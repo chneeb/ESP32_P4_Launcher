@@ -3,7 +3,9 @@
  * SD card, shared I2C bus and board info here; display, touch and audio in
  * their own files. Capability bits are set as each device comes up.
  */
+#include <stdio.h>
 #include "board_internal.h"
+#include "esp_bit_defs.h"
 #include "board_pins.h"
 
 #include "esp_log.h"
@@ -27,6 +29,9 @@ static bsp_info_t s_info = {
 };
 
 static bool s_sd_mounted;
+static sdmmc_card_t *s_sd_card;          /* for bsp_sdcard_unmount */
+static sd_pwr_ctrl_handle_t s_sd_pwr;
+static char s_sd_mp[16];
 static i2c_master_bus_handle_t s_i2c;
 
 esp_err_t bsp_init(void)
@@ -77,8 +82,9 @@ esp_err_t bsp_sdcard_mount(const char *mount_point)
     for (int attempt = 1; attempt <= 3; attempt++) {
         sdmmc_host_t host = SDMMC_HOST_DEFAULT();
         host.slot = SDMMC_HOST_SLOT_0;
-        /* 40 MHz first; Elecrow runs the card at 20 MHz, the retries fall back to that */
-        host.max_freq_khz = attempt == 1 ? SDMMC_FREQ_HIGHSPEED : SDMMC_FREQ_DEFAULT;
+        /* The AIO routes only D0 and has shown write timeouts at high-speed clock. Keep the
+         * single-bit card at the default 20 MHz; a slower card bus is preferable to failed writes. */
+        host.max_freq_khz = SDMMC_FREQ_DEFAULT;
         host.pwr_ctrl_handle = pwr;
 
         sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
@@ -98,9 +104,13 @@ esp_err_t bsp_sdcard_mount(const char *mount_point)
         sdmmc_card_t *card = NULL;
         err = esp_vfs_fat_sdmmc_mount(mount_point, &host, &slot, &mount_cfg, &card);
         if (err == ESP_OK) {
-            ESP_LOGI(TAG, "SD mounted at %s (%s, %llu MB)", mount_point, card->cid.name,
-                     ((uint64_t)card->csd.capacity * card->csd.sector_size) >> 20);
+            ESP_LOGI(TAG, "SD mounted at %s (%s, %llu MB, %u MHz, %u-bit)", mount_point, card->cid.name,
+                     ((uint64_t)card->csd.capacity * card->csd.sector_size) >> 20,
+                     (unsigned)(host.max_freq_khz / 1000), (unsigned)slot.width);
             s_sd_mounted = true;
+            s_sd_card = card;
+            s_sd_pwr = pwr;
+            snprintf(s_sd_mp, sizeof(s_sd_mp), "%s", mount_point);
             board_set_cap(BSP_CAP_SDCARD);
             return ESP_OK;
         }
@@ -121,4 +131,30 @@ esp_err_t bsp_sdcard_mount(const char *mount_point)
 bool bsp_sdcard_mounted(void)
 {
     return s_sd_mounted;
+}
+
+/* The SDMMC host stays up: the C6 may be on its other slot (SDIO). Only the card goes. */
+static esp_err_t sd_host_keep(void) { return ESP_OK; }
+
+esp_err_t bsp_sdcard_unmount(void)
+{
+    if (!s_sd_mounted) return ESP_OK;
+    s_sd_card->host.flags &= ~SDMMC_HOST_FLAG_DEINIT_ARG;
+    s_sd_card->host.deinit = sd_host_keep;
+    esp_err_t err = esp_vfs_fat_sdcard_unmount(s_sd_mp, s_sd_card);
+    if (err != ESP_OK) ESP_LOGW(TAG, "SD unmount: %s", esp_err_to_name(err));
+    s_sd_card = NULL;
+    s_sd_mounted = false;
+    if (s_sd_pwr) sd_pwr_ctrl_del_on_chip_ldo(s_sd_pwr);    /* card power off; the next mount turns it on */
+    s_sd_pwr = NULL;
+    ESP_LOGI(TAG, "SD unmounted");
+    return err;
+}
+
+/* Pins for apps (IRQ interface), from Elecrow's V1.0 schematic: the kit's headers mostly repeat on-board
+ * signals. Free: 47/48 (UART connector J19, through a 3.3/5 V level shifter with pull-ups). 45/46 (I2C2 on J8)
+ * are the camera's I2C bus (board_camera.c), so not offered. Not tested on the hardware. */
+uint64_t bsp_app_gpio_mask(void)
+{
+    return BIT64(47) | BIT64(48);
 }

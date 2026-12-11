@@ -8,12 +8,15 @@
  * app is never killed while it holds a launcher/driver lock (heap, VFS, ...).
  */
 #include "lx_services.h"
+#include "lx_usbd.h"
 
 #include <stdio.h>
 #include <time.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <unistd.h>
+#include "esp_random.h"
 #include <strings.h>
 
 #include "esp_heap_caps.h"
@@ -21,7 +24,9 @@
 #include "esp_mmu_map.h"
 #include "esp_memory_utils.h"
 #include "esp_timer.h"
+#include "esp_chip_info.h"
 #include "esp_log.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -202,6 +207,18 @@ static bool sys_utc_time(int64_t *seconds)
     return true;
 }
 
+static int sys_chip_rev(void)
+{
+    esp_chip_info_t ci;
+    esp_chip_info(&ci);
+    return ci.revision;              /* major * 100 + minor */
+}
+
+static void sys_random(void *buf, size_t len)
+{
+    if (buf && len) esp_fill_random(buf, len);
+}
+
 static const papp_if_sys_t s_if_sys = {
     .hdr = { PAPP_IF_SYS, PAPP_IF_SYS_VER, sizeof(papp_if_sys_t) },
     .abi_version    = LX_ABI_VERSION,
@@ -213,6 +230,8 @@ static const papp_if_sys_t s_if_sys = {
     .board_id       = sys_board_id,
     .local_time     = sys_local_time,
     .utc_time       = sys_utc_time,
+    .chip_rev       = sys_chip_rev,
+    .random         = sys_random,
 };
 
 /* â”€â”€ MEM â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
@@ -231,6 +250,12 @@ static uint32_t mem_idf_caps(uint32_t caps, size_t size)
 static void *mem_alloc(size_t size, uint32_t caps, size_t align)
 {
     SVC_ENTER();
+    if (caps & PAPP_MEM_LPRAM) {                /* only on request: slow, rarely-touched data */
+        void *lp = (caps & PAPP_MEM_DMA) ? NULL : lx_lpram_alloc(size, align);
+        track_add(lp);
+        SVC_LEAVE();
+        return lp;
+    }
     uint32_t c = mem_idf_caps(caps, size);
     if (caps & PAPP_MEM_DMA) {
         if (align < 64) align = 64;
@@ -252,9 +277,14 @@ static void *mem_realloc(void *ptr, size_t size)
     if (ptr && !track_remove(ptr)) {
         ESP_LOGW(TAG, "realloc of unknown pointer %p", ptr);
     }
-    uint32_t c = MALLOC_CAP_8BIT | (size >= 1024 ? MALLOC_CAP_SPIRAM : 0);
-    void *p = heap_caps_realloc(ptr, size, c);
-    if (!p && size >= 1024) p = heap_caps_realloc(ptr, size, MALLOC_CAP_8BIT);
+    void *p;
+    if (lx_lpram_owns(ptr)) {                   /* stays in low-power RAM */
+        p = lx_lpram_realloc(ptr, size);
+    } else {
+        uint32_t c = MALLOC_CAP_8BIT | (size >= 1024 ? MALLOC_CAP_SPIRAM : 0);
+        p = heap_caps_realloc(ptr, size, c);
+        if (!p && size >= 1024) p = heap_caps_realloc(ptr, size, MALLOC_CAP_8BIT);
+    }
     if (p) track_add(p);
     else if (ptr && size) track_add(ptr);    /* realloc failed: old block still owned */
     SVC_LEAVE();
@@ -265,13 +295,15 @@ static void mem_free(void *ptr)
 {
     if (!ptr) return;
     SVC_ENTER();
-    if (track_remove(ptr)) heap_caps_free(ptr);
-    else ESP_LOGW(TAG, "free of unknown pointer %p ignored", ptr);
+    if (!track_remove(ptr)) ESP_LOGW(TAG, "free of unknown pointer %p ignored", ptr);
+    else if (lx_lpram_owns(ptr)) lx_lpram_free(ptr);
+    else heap_caps_free(ptr);
     SVC_LEAVE();
 }
 
 static size_t mem_free_size(uint32_t caps)
 {
+    if (caps & PAPP_MEM_LPRAM) return lx_lpram_free_size();
     return heap_caps_get_free_size(mem_idf_caps(caps, (caps & PAPP_MEM_FAST) ? 0 : 1024));
 }
 
@@ -641,6 +673,97 @@ static int fs_mkdir(const char *path)
     return r;
 }
 
+/* FS v2: stat, rename, rmdir and directories. Directories are tracked like files and
+ * closed at the end of the run. */
+static DIR *s_dirs[PAPP_FS_MAX_DIRS];
+
+static int fs_stat(const char *path, papp_stat_t *out)
+{
+    struct stat st;
+    SVC_ENTER();
+    int r = stat(path, &st);
+    if (r == 0 && out) {
+        memset(out, 0, sizeof(*out));
+        out->is_dir = S_ISDIR(st.st_mode);
+        out->size = out->is_dir ? 0 : (int64_t)st.st_size;
+        out->mtime = (int64_t)st.st_mtime;
+    }
+    SVC_LEAVE();
+    return r == 0 ? 0 : -1;
+}
+
+static int fs_rename(const char *from, const char *to)
+{
+    SVC_ENTER();
+    int r = rename(from, to);
+    SVC_LEAVE();
+    return r == 0 ? 0 : -1;
+}
+
+static int fs_rmdir(const char *path)
+{
+    SVC_ENTER();
+    int r = rmdir(path);
+    SVC_LEAVE();
+    return r == 0 ? 0 : -1;
+}
+
+static papp_dir_t *fs_opendir(const char *path)
+{
+    SVC_ENTER();
+    DIR *d = NULL;
+    int slot = -1;
+    for (int i = 0; i < PAPP_FS_MAX_DIRS && slot < 0; i++)
+        if (!s_dirs[i]) slot = i;
+    if (slot >= 0 && (d = opendir(path)) != NULL) s_dirs[slot] = d;
+    SVC_LEAVE();
+    return (papp_dir_t *)d;
+}
+
+static int dir_slot(papp_dir_t *d)
+{
+    for (int i = 0; d && i < PAPP_FS_MAX_DIRS; i++)
+        if (s_dirs[i] == (DIR *)d) return i;
+    return -1;
+}
+
+static int fs_readdir(papp_dir_t *d, papp_dirent_t *out)
+{
+    if (dir_slot(d) < 0 || !out) return -1;
+    SVC_ENTER();
+    int r = 0;
+    struct dirent *e;
+    while ((e = readdir((DIR *)d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        memset(out, 0, sizeof(*out));
+        strlcpy(out->name, e->d_name, sizeof(out->name));
+        out->is_dir = e->d_type == DT_DIR;
+        r = 1;
+        break;
+    }
+    SVC_LEAVE();
+    return r;
+}
+
+static void fs_closedir(papp_dir_t *d)
+{
+    int i = dir_slot(d);
+    if (i < 0) return;
+    SVC_ENTER();
+    closedir(s_dirs[i]);
+    s_dirs[i] = NULL;
+    SVC_LEAVE();
+}
+
+static int fs_space(const char *path, uint64_t *total_bytes, uint64_t *free_bytes)
+{
+    if (!path || !path[0]) return -1;
+    SVC_ENTER();
+    esp_err_t err = esp_vfs_fat_info(path, total_bytes, free_bytes);
+    SVC_LEAVE();
+    return err == ESP_OK ? 0 : -1;
+}
+
 static const papp_if_fs_t s_if_fs = {
     .hdr = { PAPP_IF_FS, PAPP_IF_FS_VER, sizeof(papp_if_fs_t) },
     .open   = fs_open,
@@ -652,6 +775,13 @@ static const papp_if_fs_t s_if_fs = {
     .size   = fs_size,
     .remove = fs_remove,
     .mkdir  = fs_mkdir,
+    .stat     = fs_stat,
+    .rename   = fs_rename,
+    .rmdir    = fs_rmdir,
+    .opendir  = fs_opendir,
+    .readdir  = fs_readdir,
+    .closedir = fs_closedir,
+    .space    = fs_space,
 };
 
 /* â”€â”€ Registry & run bookkeeping â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
@@ -666,17 +796,26 @@ static const papp_iface_hdr_t *const s_registry[] = {
     &lx_if_thrd.hdr,
     &lx_if_ui.hdr,
     &lx_if_net.hdr,
-#if CONFIG_BT_NIMBLE_ENABLED && CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
+#if (CONFIG_BT_NIMBLE_ENABLED && CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || (CONFIG_BT_BLUEDROID_ENABLED && CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID)
     &lx_if_ble.hdr,
 #endif
+    &lx_if_usbh.hdr,
+    &lx_if_pwr.hdr,
+    &lx_if_hidd.hdr,
+    &lx_if_irq.hdr,
+    &lx_if_codc.hdr,
+    &lx_if_cam.hdr,
+    &lx_if_espn.hdr,
 };
 
 void lx_svc_init(lx_app_log_sink_t log_sink)
 {
     s_log_sink = log_sink;
     s_track_lock = xSemaphoreCreateMutex();
+    lx_svc_codec_init();
     lx_svc_net_init();
     lx_svc_ble_init();
+    lx_svc_irq_init();
 }
 
 const papp_iface_hdr_t *lx_svc_find(uint32_t id, uint16_t min_version)
@@ -693,19 +832,29 @@ void lx_svc_begin_run(void)
     lx_svc_exit_flag = false;
     lx_overlay_reset();
     lx_input_flush();           /* the app sees only input from its own run */
+    lx_input_mouse_reset();
     lx_svc_busy_count = 0;
     memset(s_files, 0, sizeof(s_files));
     memset(s_file_bufs, 0, sizeof(s_file_bufs));
     s_ptrs = NULL; s_ptr_cap = 0; s_ptr_used = 0; s_ptr_live = 0;
+    lx_svc_irq_begin_run();
 }
 
 void lx_svc_end_run(uint32_t *leaked_allocs, uint32_t *leaked_bytes, uint32_t *leaked_files)
 {
     uint32_t na = 0, nb = 0, nf = 0;
+    lx_svc_irq_end_run();       /* first: no interrupt may run app code or touch its memory after this */
+    lx_input_rumble_stop();     /* motors the app left running */
     for (uint32_t i = 0; i < s_ptr_cap; i++) {
         if (s_ptrs[i] > PTR_TOMB) {
-            nb += heap_caps_get_allocated_size((void *)s_ptrs[i]);
-            heap_caps_free((void *)s_ptrs[i]);
+            void *p = (void *)s_ptrs[i];
+            if (lx_lpram_owns(p)) {
+                nb += lx_lpram_size(p);
+                lx_lpram_free(p);
+            } else {
+                nb += heap_caps_get_allocated_size(p);
+                heap_caps_free(p);
+            }
             na++;
         }
     }
@@ -718,6 +867,8 @@ void lx_svc_end_run(uint32_t *leaked_allocs, uint32_t *leaked_bytes, uint32_t *l
             na++;
         }
 
+    for (int i = 0; i < PAPP_FS_MAX_DIRS; i++)
+        if (s_dirs[i]) { closedir(s_dirs[i]); s_dirs[i] = NULL; nf++; }
     for (int i = 0; i < MAX_FILES; i++) {
         if (s_files[i]) {
             fclose(s_files[i]);
@@ -730,8 +881,14 @@ void lx_svc_end_run(uint32_t *leaked_allocs, uint32_t *leaked_bytes, uint32_t *l
     lx_comp_destroy_all();      /* surfaces, streams and sync objects go */
     lx_audio_close_all();       /* with the app; not counted as leaks    */
     lx_thrd_end_run();
+    lx_svc_espn_end_run();      /* ESP-NOW off on the C6, before NET lets the radio go */
     lx_svc_net_end_run();       /* after the threads: none of them is in a call */
     lx_svc_ble_end_run();       /* advertising, connections, GATT table, host */
+    lx_svc_usbh_end_run();      /* USB devices the app left open */
+    lx_svc_pwr_end_run();       /* charging back on if the app stopped it */
+    lx_svc_cam_end_run();       /* the camera: a recording finished, the stream and its buffers stopped */
+    lx_svc_codec_end_run();     /* JPEG engines and their buffers */
+    lx_usbd_end_run();          /* USB-C back to the launcher's USB link */
     lx_ui_reset();              /* a browser the app was killed in */
     *leaked_allocs = na; *leaked_bytes = nb; *leaked_files = nf;
 }

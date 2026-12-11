@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "esp_err.h"
@@ -26,6 +27,10 @@ extern "C" {
 #define BSP_CAP_USB_HOST  (1u << 6)
 #define BSP_CAP_BATTERY   (1u << 7)
 #define BSP_CAP_RTC       (1u << 8)
+#define BSP_CAP_KEYBOARD  (1u << 9)   /* a keyboard of the board's own may come and go: poll bsp_keyboard_read */
+#define BSP_CAP_CHARGE    (1u << 10)  /* the board can turn its battery's charging on and off: bsp_set_charge */
+#define BSP_CAP_CAMERA    (1u << 11)  /* a camera may be fitted: bsp_camera_init tells whether it answers */
+#define BSP_CAP_MIC       (1u << 12)  /* a microphone: bsp_audio_in_* */
 
 typedef struct {
     const char *id;            /* "guition_p4_43"                       */
@@ -47,6 +52,9 @@ const bsp_info_t *bsp_info(void);
 /* Mount the SD card FAT filesystem at mount_point (e.g. "/sd"). */
 esp_err_t bsp_sdcard_mount(const char *mount_point);
 bool      bsp_sdcard_mounted(void);
+/* Unmount the card (open files must be closed first) and turn its power off, so it can be taken out;
+ * bsp_sdcard_mount mounts it again. The SDMMC host stays up (the C6 may share it). */
+esp_err_t bsp_sdcard_unmount(void);
 
 /* ── Display ───────────────────────────────────────────────────────────────
  * The panel scans out one of bsp_display_fb_count() RGB565 framebuffers
@@ -64,6 +72,11 @@ bool      bsp_display_wait_vsync(uint32_t timeout_ms);
  * into the hidden buffer. */
 bool      bsp_display_wait_flip(uint32_t timeout_ms);
 void      bsp_display_backlight(int percent);   /* 0 = off                    */
+/* Test aid (DevLink "display off"): false stops the panel's scan-out of the frame buffers, so no
+ * PSRAM bandwidth goes to the refresh, and turns the backlight off; true restores both. While it is
+ * off, wait_flip / wait_vsync return at once / after a frame time. Optional: ESP_ERR_NOT_SUPPORTED
+ * on boards that don't have it. */
+esp_err_t bsp_display_scanout(bool on);
 
 /* ── Touch ─────────────────────────────────────────────────────────────────
  * Points are reported in landscape coordinates (the same frame lx_canvas and
@@ -88,6 +101,13 @@ int       bsp_audio_rate(void);
  * returns frames written. */
 size_t    bsp_audio_write(const int16_t *stereo, size_t frames, uint32_t timeout_ms);
 void      bsp_audio_volume(int percent);          /* 0 = mute                    */
+/* Microphone (BSP_CAP_MIC): mono 16-bit at bsp_audio_rate(), only between start and stop.
+ * read blocks until frames are in or timeout_ms passes; returns frames read. The launcher
+ * has weak defaults (no microphone) for boards without one. */
+esp_err_t bsp_audio_in_start(void);
+void      bsp_audio_in_stop(void);
+size_t    bsp_audio_in_read(int16_t *mono, size_t frames, uint32_t timeout_ms);
+void      bsp_audio_in_gain(int db);              /* analog gain, 0..42 dB       */
 
 /* ── Buttons and analog inputs ─────────────────────────────────────────────
  * Buttons on the board (or an add-on found at init), decoded into the
@@ -112,10 +132,29 @@ void      bsp_audio_volume(int percent);          /* 0 = mute                   
 #define BSP_BTN_RIGHT    (1u << 19)
 
 #define BSP_ANALOG_PADDLE 0
+/* An accelerometer, where the board has one: 32768 is 0 g, 4096 to the g, the board's own axes. Unlike the
+ * paddle these are read when asked for (bsp_analog_read may take a bus transaction), not polled. */
+#define BSP_ANALOG_ACCEL_X 16
+#define BSP_ANALOG_ACCEL_Y 17
+#define BSP_ANALOG_ACCEL_Z 18
+
+/* Optional board Ethernet interface. IP/address fields use lwIP network byte order. */
+typedef struct {
+    char ip[16];
+    uint32_t address, netmask, gateway, dns;
+} bsp_ethernet_info_t;
+esp_err_t bsp_ethernet_init(void);                     /* ESP_ERR_NOT_SUPPORTED when absent */
+bool      bsp_ethernet_info(bsp_ethernet_info_t *out); /* true when link has a DHCP address */
 
 esp_err_t bsp_buttons_init(void);
 uint32_t  bsp_buttons_read(void);                 /* BSP_BTN_* currently down     */
 int       bsp_analog_read(int ch);                /* 0..65535 (calibrated), -1 if absent */
+
+/* A keyboard of the board's own (BSP_CAP_KEYBOARD): keyboard reports as a USB boot
+ * keyboard sends them (the modifier byte, up to six HID usages held), oldest first. Returns 1 with the next
+ * report, 0 when none is waiting; *present says whether the keyboard is there. Polled from the input task every
+ * few ms, which is also when the board looks for it and reads its keys. Boards without one need not define it. */
+int       bsp_keyboard_read(bool *present, uint8_t *mods, uint8_t keys[6]);
 
 /* ── Real-time clock ───────────────────────────────────────────────────────
  * Keeps UTC (seconds since 1970) across power-off. bsp_rtc_init sets BSP_CAP_RTC
@@ -128,6 +167,84 @@ esp_err_t bsp_rtc_set(int64_t utc);
 /* Battery voltage in mV at its divider, -1 if the board can't measure it. Without a
  * cell fitted the value is meaningless: callers check it is in the range of a Li-ion. */
 int       bsp_battery_mv(void);
+
+/* ── Battery and charging (boards with BSP_CAP_BATTERY / BSP_CAP_CHARGE) ──────
+ * A reading of the battery: the whole pack, a cell, the current (positive = charging), and what the charger
+ * says. bsp_set_charge allows or stops charging. Boards without them need not define either (the launcher
+ * has weak versions that answer ESP_ERR_NOT_SUPPORTED). */
+typedef struct {
+    int  pack_mv, cell_mv, ma;
+    bool charging;            /* the charger says it is charging                 */
+    bool charge_enabled;      /* charging is allowed (bsp_set_charge)            */
+} bsp_power_t;
+esp_err_t bsp_power_read(bsp_power_t *out);
+esp_err_t bsp_set_charge(bool on);
+/* Switch the board off, if it can do that itself (Tab5: the power chip's off pulse). Returns only when it
+ * could not: ESP_ERR_NOT_SUPPORTED (the launcher's weak version) or it is still powered (from USB). */
+esp_err_t bsp_power_off(void);
+
+/* ── Camera (boards with BSP_CAP_CAMERA) ─────────────────────────────────────
+ * A MIPI-CSI sensor through the ISP. bsp_camera_init sets it up the first time (slow: probes the sensor,
+ * starts esp_video) and is cheap after that; ESP_ERR_NOT_FOUND = no sensor answers, ESP_ERR_NOT_SUPPORTED =
+ * the board has no camera (the launcher's weak versions). start / stop a stream: frames in PSRAM, DMA-capable.
+ * get hands out the newest frame (one at a time: put it back); a sink sees every frame, in the camera's
+ * task, before that. BSP_CAM_YUV420 = packed 4:2:0 lines "U Y Y" / "V Y Y", as the PPA and the H.264 engine
+ * take it. Boards with a camera implement these with drivers/lx_camdrv. */
+#define BSP_CAM_YUV420 0
+#define BSP_CAM_RGB565 1
+typedef struct {
+    char     sensor[24];
+    uint16_t w, h;            /* what the ISP gives */
+    uint8_t  fps;
+} bsp_camera_info_t;
+typedef struct {
+    const uint8_t *data;
+    size_t   len;
+    uint16_t w, h;
+    uint8_t  fmt;             /* BSP_CAM_* */
+    uint32_t seq;             /* frame number since start */
+    int64_t  time_us;         /* esp_timer time it was taken */
+    int      index;
+} bsp_camera_frame_t;
+typedef void (*bsp_camera_sink_t)(const bsp_camera_frame_t *f, void *user);
+esp_err_t bsp_camera_init(bsp_camera_info_t *info);
+esp_err_t bsp_camera_start(int fmt, int buffers);
+esp_err_t bsp_camera_stop(void);
+esp_err_t bsp_camera_get(bsp_camera_frame_t *f, uint32_t timeout_ms);
+void      bsp_camera_put(const bsp_camera_frame_t *f);
+/* sink NULL = none; returns once a sink call in progress has finished */
+void      bsp_camera_set_sink(bsp_camera_sink_t sink, void *user);
+void      bsp_camera_stats(uint32_t *frames, uint32_t *dropped);
+/* The chip's H.264 encoder for camera frames (BSP_CAM_YUV420), one stream at a time. enc_frame encodes one
+ * frame (blocking, a few ms): *out = Annex-B NAL units (start codes; SPS + PPS before each IDR) in the
+ * encoder's buffer, valid until the next call; *key = an IDR frame. ESP_ERR_NOT_SUPPORTED = no encoder. */
+esp_err_t bsp_camera_enc_open(int w, int h, int fps, uint32_t bitrate, int gop);
+esp_err_t bsp_camera_enc_frame(const void *yuv, size_t len, const uint8_t **out, size_t *out_len, bool *key);
+void      bsp_camera_enc_close(void);
+/* Picture controls: the ids and units are PAPP_CAM_CTRL_* (papp_abi.h CAM v2), kept equal here. Set while the
+ * stream runs or before it; every bsp_camera_start begins from the defaults. ESP_ERR_NOT_SUPPORTED = the board
+ * lacks it, ESP_ERR_INVALID_ARG = a value out of range. get: the current value (exposure / gain: what the sensor
+ * runs with, also in auto) and its range; the exposure / gain ranges are known once a frame has been taken. */
+#define BSP_CAM_CTRL_AUTO_EXPOSURE 1
+#define BSP_CAM_CTRL_EXPOSURE      2
+#define BSP_CAM_CTRL_GAIN          3
+#define BSP_CAM_CTRL_EV            4
+#define BSP_CAM_CTRL_AUTO_WB       5
+#define BSP_CAM_CTRL_WARMTH        6
+#define BSP_CAM_CTRL_BRIGHTNESS    7
+#define BSP_CAM_CTRL_CONTRAST      8
+#define BSP_CAM_CTRL_SATURATION    9
+#define BSP_CAM_CTRL_HUE           10
+#define BSP_CAM_CTRL_SHARPNESS     11
+#define BSP_CAM_CTRL_COUNT         12
+esp_err_t bsp_camera_control_set(int id, int32_t value);
+esp_err_t bsp_camera_control_get(int id, int32_t *value, int32_t *min, int32_t *max, int32_t *def);
+
+/* ── Pins for apps (the IRQ interface) ───────────────────────────────────────
+ * Bit n set = GPIO n is on a header or port and the board does not use it, so an app may drive it and take
+ * its interrupts. Asked at each app start (a board may leave out pins an add-on it found uses). Boards that
+ * don't define it give apps no pins (weak version in the launcher answers 0). */
+uint64_t bsp_app_gpio_mask(void);
 
 #ifdef __cplusplus
 }

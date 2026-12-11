@@ -52,9 +52,18 @@ const char *papp_board_id(void);
 uint32_t    papp_launcher_abi(void);
 bool        papp_local_time(papp_datetime_t *out);  /* false: clock not set, or older launcher */
 bool        papp_utc_time(int64_t *seconds);        /* Unix time (UTC); false: not set, or launcher < 0.27 */
+/* The chip revision, major * 100 + minor (v1.3 = 103, v3.2 = 302); -1: launcher < 0.33, which can't
+ * tell. SIMD code must match it: PIE (-march ..._xesppie) below 300, _xespv from 300 (other encodings
+ * of the same instructions; either faults on the other generation). Unknown = use plain C. */
+int         papp_chip_rev(void);
+/* Bytes from the hardware random number generator (keys, nonces). False on a launcher without it (SYS v5, launcher < 0.34):
+ * buf is then left as it was, and the app must not use it for anything secret. */
+bool        papp_random(void *buf, size_t len);
 
 /* ── Memory ─────────────────────────────────────────────────────────────── */
 void  *papp_alloc(size_t size, uint32_t caps, size_t align);   /* PAPP_MEM_* caps */
+/* PAPP_MEM_LPRAM: the P4's low-power RAM (about 30 KB, ~50x slower than SRAM), never handed out
+ * for any other request; NULL on launchers before 0.33. papp_mem_free_size(PAPP_MEM_LPRAM) = free. */
 void  *papp_realloc(void *ptr, size_t size);
 void   papp_free(void *ptr);
 size_t papp_mem_free_size(uint32_t caps);
@@ -69,6 +78,7 @@ int    papp_code_sync(void *code, size_t size);
 
 /* ── Files (also reachable through stdio when linking libc) ─────────────── */
 const papp_if_fs_t *papp_fs(void);   /* NULL if the launcher has no FS */
+bool papp_fs_space(const char *path, uint64_t *total_bytes, uint64_t *free_bytes);
 
 /* ── Display ────────────────────────────────────────────────────────────────
  * Draw into a surface of any size; the launcher scales it to the display
@@ -95,6 +105,11 @@ int             papp_disp_touch(papp_surface_t *s, papp_touch_point_t *pts, int 
  * launcher 0.29.1 (DISP v4): draw it yourself then. */
 int             papp_disp_blit(papp_surface_t *s, const papp_blit_t *b);
 int             papp_disp_fill(papp_surface_t *s, int x, int y, int w, int h, uint16_t color);
+/* A decoded video frame (planar YUV 4:2:0, FFmpeg's yuv420p) turned into RGB565 and scaled by the PPA into
+ * the buffer from papp_disp_lock: see papp_yuv_t. PAPP_E_UNSUPPORTED before launcher 0.37 (DISP v5).
+ * For video, make the surface the frame's size and blit at scale 1: present() then scales it to the screen
+ * in the background while the next frame decodes. A 640x360 frame takes ~18 ms here (most of it PSRAM). */
+int             papp_disp_blit_yuv(papp_surface_t *s, const papp_yuv_t *f);
 
 /* ── Audio ──────────────────────────────────────────────────────────────────
  * Open a stream at the rate/format your engine produces; the launcher
@@ -124,9 +139,50 @@ bool     papp_input_key_down(uint16_t usage);                   /* HID usage id 
 uint16_t papp_input_modifiers(void);                            /* PAPP_MOD_*   */
 bool     papp_input_poll_event(papp_input_event_t *ev);         /* false: none  */
 void     papp_input_flush(void);
-/* Board analog inputs (PAPP_ANALOG_PADDLE): 0..65535, -1 if absent or the
- * launcher predates INPT v2. */
+/* Board analog inputs: 0..65535, -1 if absent or the launcher predates INPT v2.
+ * PAPP_ANALOG_PADDLE is a paddle's pot. PAPP_ANALOG_ACCEL_X/Y/Z are an accelerometer,
+ * on boards that have one (the M5Stack Tab5): 32768 is 0 g, 4096 to the g, the board's
+ * own axes. -1 on other boards and on launchers before these were added.
+ *   int z = papp_input_analog(PAPP_ANALOG_ACCEL_Z);
+ *   if (z >= 0) { float g = (z - 32768) / 4096.0f; ... }                    */
 int      papp_input_analog(int ch);
+/* Whether a keyboard is attached now (a USB keyboard, or one the board has of its own): an app can lay out
+ * on-screen keys only when there is none. False on a launcher too old to say. */
+bool     papp_input_keyboard(void);
+/* Every control of a pad, flight stick, throttle or wheel (launcher >= 0.38, INPT v4): its kind, up to 8 axes
+ * each with its role (PAPP_AXIS_THROTTLE ...), 32 buttons by number, 2 hats. On an older launcher it is
+ * made from papp_input_gamepad. papp_input_gamepad keeps working for every device: a flight stick there has
+ * X/Y = left stick, twist = right stick X, throttle = right stick Y and RT, trigger = A.
+ *   papp_joystick_t j;
+ *   if (papp_input_joystick(0, &j)) for (int i = 0; i < j.naxes; i++)
+ *       if (j.role[i] == PAPP_AXIS_THROTTLE || j.role[i] == PAPP_AXIS_SLIDER) throttle = j.axis[i];   */
+bool     papp_input_joystick(int player, papp_joystick_t *out);
+/* Accelerometer / gyro of pads that have them (DualShock 4, DualSense, Wii Remote); false otherwise */
+bool     papp_input_motion(int player, papp_motion_t *out);
+/* Vibration: strong = the heavy motor, weak = the light one, 0..65535, for ms (0 = until the next call).
+ * Stops when the app ends. False if the pad has no motors or the launcher predates INPT v4.
+ *   papp_input_rumble(0, 40000, 20000, 200);      // a short hit */
+bool     papp_input_rumble(int player, uint16_t strong, uint16_t weak, uint32_t ms);
+/* Force-feedback wheels (the joystick's flags have PAPP_JOY_FORCE; launcher >= 0.38, INPT v5). Each returns false
+ * when the player's device can't, or the launcher is older. Everything goes back to the user's own settings
+ * (Settings -> Map controller: rotation, strength) when the app ends; the user's strength scales what the app asks
+ * for (Light = as asked, up to 2x; Off = none), so tune for Light. rumble() shakes such a wheel.
+ *   papp_input_wheel_range(0, 270);           // lock to lock, 40..900 degrees; 0 = the user's setting
+ *   papp_input_force(0, -12000);              // a steady push to the left (-32768..32767), 0 = none
+ *   papp_input_spring(0, 30000);              // centring spring 0..65535, 0 = off, -1 = the user's        */
+bool     papp_input_wheel_range(int player, uint16_t degrees);
+bool     papp_input_force(int player, int16_t force);
+bool     papp_input_spring(int player, int32_t strength);
+/* A USB mouse, trackball, or the mouse part of a touchpad / keyboard / wireless receiver (launcher >= 0.40,
+ * INPT v6; several are merged). Each call returns the movement, wheel steps and clicks since the previous call.
+ * False (and *out all 0) with no mouse, or on an older launcher.
+ *   papp_mouse_t m;
+ *   if (papp_input_mouse(&m)) {
+ *       x += m.dx; y += m.dy;                           // counts, +y = down
+ *       if (m.clicks & PAPP_MOUSE_LEFT) click(x, y);    // pressed since the last call, even if already let go
+ *       scroll -= m.wheel;                              // + = wheel turned away from you
+ *   }                                                                                                      */
+bool     papp_input_mouse(papp_mouse_t *out);
 
 /* ── Threads ────────────────────────────────────────────────────────────────
  * NULL / false when the launcher has no THRD. cfg may be NULL (8 KB internal
@@ -184,6 +240,17 @@ int  papp_ui_volume(void);
  * cancelled, < 0 no Wi-Fi or a launcher before 0.29 (PAPP_E_UNSUPPORTED).
  *   if (papp_net()->up() < 0 && papp_ui_wifi() == 1) ... connected */
 int  papp_ui_wifi(void);
+/* Hand over to another installed app: target = its app id ("emu.nes") or a
+ * /sd/apps/.../x.papp path, arg = its argv[1] (NULL = none). On success this app
+ * exits (like papp_exit) and the other one starts; it does not return. Errors
+ * leave this app running: PAPP_E_NOT_FOUND (not installed: papp_ui_open_store
+ * offers it), PAPP_E_ARG, PAPP_E_UNSUPPORTED (an older launcher).
+ *   papp_ui_open_app("emu.nes", "/sd/roms/nes/game.nes"); */
+int  papp_ui_open_app(const char *target, const char *arg);
+/* Exit to the launcher's Store, on the page of app_id ("emu.gbc"), e.g. to
+ * install a missing app. Does not return on success; PAPP_E_ARG,
+ * PAPP_E_UNSUPPORTED (an older launcher). */
+int  papp_ui_open_store(const char *app_id);
 
 /* ── Network ────────────────────────────────────────────────────────────── */
 /* Wi-Fi, sockets, TLS and HTTP(S): the NET interface (papp_abi.h has the calls). NULL on a
@@ -211,6 +278,54 @@ const papp_if_net_t *papp_net(void);
  *   papp_ble_adv_cfg_t a = { .adv = adv, .adv_len = n, .connectable = 1 };
  *   ble->adv_start(&a);    then wait_event() for CONNECTED / WRITE / SUBSCRIBE, notify() values */
 const papp_if_ble_t *papp_ble(void);
+
+/* The USB host interface (papp_abi.h has the calls): NULL on launchers without it; on boards
+ * without a USB host port its list() answers PAPP_E_UNSUPPORTED. */
+const papp_if_usbh_t *papp_usbh(void);
+
+/* The battery and charging (papp_abi.h has the calls): NULL on launchers without it. */
+const papp_if_pwr_t *papp_pwr(void);
+/* The USB HID device (papp_abi.h has the calls): NULL on launchers and boards without it. */
+const papp_if_hidd_t *papp_hidd(void);
+
+/* GPIO pins, hardware timers and their interrupts (papp_abi.h has the calls and the rules for a direct
+ * handler): NULL on launchers before 0.35. A deferred interrupt is taken with wait(), or with
+ * papp_irq_thread(): a thread on the interrupt's core (prio PAPP_PRIO_*) that calls fn for each event
+ * until the interrupt is detached or the app is asked to exit; join it after detach.
+ *   const papp_if_irq_t *irq = papp_irq();
+ *   irq->gpio_config(5, PAPP_GPIO_INPUT, PAPP_GPIO_PULL_UP);
+ *   papp_irq_cfg_t c = { .core = 1 };  papp_irq_t *h;
+ *   if (irq->gpio_attach(5, PAPP_IRQ_FALLING, &c, &h) == PAPP_E_OK)
+ *       papp_irq_thread(h, on_press, NULL, PAPP_PRIO_HIGH); */
+const papp_if_irq_t *papp_irq(void);
+/* Codecs (papp_abi.h has the calls): the hardware JPEG engine, video and audio decoders, and (hdr.version >= 2,
+ * launcher 0.40) the demuxer: MP4 / MOV / M4A, MP3, ADTS files as packets with times for the decoders.
+ * NULL on launchers before 0.37.
+ *   const papp_if_codc_t *c = papp_codc();
+ *   papp_demux_t *dm; papp_demux_info_t in; papp_demux_packet_t pk;
+ *   if (c && c->hdr.version >= 2 && c->demux_open("/sd/DCIM/VID_0001.mp4", &dm, &in) == PAPP_E_OK) {
+ *       // open a decoder per track: codec = in.track[in.video].codec, extra = in.track[in.video].extra
+ *       while (c->demux_read(dm, 0, &pk) == 1) { ... c->send(dec[pk.track], pk.data, pk.len, pk.pts) ... }
+ *       c->demux_close(dm);
+ *   }                                                                                              */
+const papp_if_codc_t *papp_codc(void);
+/* The camera (papp_abi.h has the calls): preview onto a surface, frames, JPEG photos, MP4 recordings.
+ * NULL on launchers before 0.39; on a board without one, info() says present = 0.
+ *   const papp_if_cam_t *cam = papp_cam();  papp_cam_info_t ci;
+ *   if (cam && cam->info(&ci) == PAPP_E_OK && ci.present && cam->open(NULL) == PAPP_E_OK)
+ *       for (;;) { cam->blit(surf, 0, 0, w, h, 0); papp_disp_present(surf); }  */
+const papp_if_cam_t *papp_cam(void);
+/* ESP-NOW (papp_abi.h has the calls): packets by MAC address between Espressif chips, no access point:
+ * IoT nodes, remotes, games between boards. NULL on launchers before 0.39; info() says present = 0 when
+ * the board's Wi-Fi chip lacks the launcher's firmware (Settings > Update). All boards on one channel.
+ *   const papp_if_espn_t *en = papp_espn();  papp_espn_info_t ei;  papp_espn_rx_t rx;  uint8_t b[250];
+ *   if (en && en->info(&ei) == PAPP_E_OK && ei.present && en->start(1) == PAPP_E_OK) {
+ *       en->send(NULL, "hello", 5);                          // broadcast
+ *       int n = en->recv(&rx, b, sizeof(b), 1000);           // n bytes from rx.mac
+ *   } */
+const papp_if_espn_t *papp_espn(void);
+typedef void (*papp_irq_fn_t)(void *arg, const papp_irq_event_t *ev);
+papp_thread_t *papp_irq_thread(papp_irq_t *h, papp_irq_fn_t fn, void *arg, uint8_t prio);
 
 #define PAPP_BLE_UUID16(v) { 2, { (uint8_t)((v) & 0xFF), (uint8_t)((v) >> 8) } }
 

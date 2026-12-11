@@ -3,7 +3,9 @@
  * SD card, shared I2C bus and board info here; display, touch and audio in
  * their own files. Capability bits are set as each device comes up.
  */
+#include <stdio.h>
 #include "board_internal.h"
+#include "esp_bit_defs.h"
 #include "board_pins.h"
 
 #include "esp_log.h"
@@ -16,9 +18,18 @@
 
 static const char *TAG = "bsp";
 
+/* boards/guition_p4_7_v3 builds these sources for a rev v3.x chip, under its own id */
+#ifdef BOARD_CHIP_V3
+#define BOARD_ID   "guition_p4_7_v3"
+#define BOARD_NAME "Guition ESP32-P4 7\" 1024x600 (chip v3)"
+#else
+#define BOARD_ID   "guition_p4_7"
+#define BOARD_NAME "Guition ESP32-P4 7\" 1024x600"
+#endif
+
 static bsp_info_t s_info = {
-    .id        = "guition_p4_7",
-    .name      = "Guition ESP32-P4 7\" 1024x600",
+    .id        = BOARD_ID,
+    .name      = BOARD_NAME,
     .caps      = BSP_CAP_USB_HOST,      /* USB OTG HS port; the rest is set at init */
     .display_w = BOARD_LCD_H_RES,
     .display_h = BOARD_LCD_V_RES,
@@ -26,6 +37,9 @@ static bsp_info_t s_info = {
 };
 
 static bool s_sd_mounted;
+static sdmmc_card_t *s_sd_card;          /* for bsp_sdcard_unmount */
+static sd_pwr_ctrl_handle_t s_sd_pwr;
+static char s_sd_mp[16];
 static i2c_master_bus_handle_t s_i2c;
 
 esp_err_t bsp_init(void)
@@ -98,6 +112,9 @@ esp_err_t bsp_sdcard_mount(const char *mount_point)
             ESP_LOGI(TAG, "SD mounted at %s (%s, %llu MB)", mount_point, card->cid.name,
                      ((uint64_t)card->csd.capacity * card->csd.sector_size) >> 20);
             s_sd_mounted = true;
+            s_sd_card = card;
+            s_sd_pwr = pwr;
+            snprintf(s_sd_mp, sizeof(s_sd_mp), "%s", mount_point);
             board_set_cap(BSP_CAP_SDCARD);
             return ESP_OK;
         }
@@ -118,4 +135,29 @@ esp_err_t bsp_sdcard_mount(const char *mount_point)
 bool bsp_sdcard_mounted(void)
 {
     return s_sd_mounted;
+}
+
+/* The SDMMC host stays up: the C6 may be on its other slot (SDIO). Only the card goes. */
+static esp_err_t sd_host_keep(void) { return ESP_OK; }
+
+esp_err_t bsp_sdcard_unmount(void)
+{
+    if (!s_sd_mounted) return ESP_OK;
+    s_sd_card->host.flags &= ~SDMMC_HOST_FLAG_DEINIT_ARG;
+    s_sd_card->host.deinit = sd_host_keep;
+    esp_err_t err = esp_vfs_fat_sdcard_unmount(s_sd_mp, s_sd_card);
+    if (err != ESP_OK) ESP_LOGW(TAG, "SD unmount: %s", esp_err_to_name(err));
+    s_sd_card = NULL;
+    s_sd_mounted = false;
+    if (s_sd_pwr) sd_pwr_ctrl_del_on_chip_ldo(s_sd_pwr);    /* card power off; the next mount turns it on */
+    s_sd_pwr = NULL;
+    ESP_LOGI(TAG, "SD unmounted");
+    return err;
+}
+
+/* Pins for apps (IRQ interface): the 2x13 "Expand IO" header JP1 (Guition schematic V1.0; each one driven
+ * and read back on a board). GPIO 20 is on the header too but is the NS4150 amplifier enable. */
+uint64_t bsp_app_gpio_mask(void)
+{
+    return BIT64(1) | BIT64(2) | BIT64(3) | BIT64(4) | BIT64(5) | BIT64(32) | BIT64(33) | BIT64(45) | BIT64(46) | BIT64(47);
 }

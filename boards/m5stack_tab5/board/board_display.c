@@ -49,7 +49,7 @@ static void backlight_init(void)
         .duty_resolution = LEDC_TIMER_10_BIT,
         .timer_num = LEDC_TIMER_0,
         .freq_hz = 5000,
-        .clk_cfg = LEDC_AUTO_CLK,
+        .clk_cfg = LEDC_USE_PLL_DIV_CLK,    /* every LEDC timer shares one source: the camera clock needs this one */
     };
     ledc_timer_config(&t);
     ledc_channel_config_t c = {
@@ -71,9 +71,20 @@ board_panel_t board_panel(void)
     if (s_panel_type >= 0) return s_panel_type;
     s_panel_type = BOARD_PANEL_ILI9881C;
     i2c_master_bus_handle_t bus = board_i2c_bus();
-    if (!bus || i2c_master_probe(bus, 0x5D, 50) == ESP_OK || i2c_master_probe(bus, 0x14, 50) == ESP_OK ||
-        i2c_master_probe(bus, 0x55, 50) != ESP_OK)
-        return s_panel_type;                    /* GT911 (or nothing found: the original panel) */
+    if (!bus) return s_panel_type;
+    /* On a Tab5 with the ST7121 panel the touch chip at 0x55 can miss a single probe straight after a restart
+     * (it is still coming out of the reset the last boot left it in), and the board would then be driven as an
+     * ILI9881C: black screen, no touch. So ask for up to 800 ms before deciding there is nothing at 0x55.
+     * A GT911 answers at once, so the original panel loses no time (#36). */
+    bool st = false;
+    for (int i = 0; i < 16 && !st; i++) {
+        if (i2c_master_probe(bus, 0x5D, 50) == ESP_OK || i2c_master_probe(bus, 0x14, 50) == ESP_OK)
+            return s_panel_type;                /* GT911: the original panel */
+        st = i2c_master_probe(bus, 0x55, 50) == ESP_OK;
+        if (!st) vTaskDelay(pdMS_TO_TICKS(50));
+        else if (i) ESP_LOGW(TAG, "touch at 0x55 answered on try %d", i + 1);
+    }
+    if (!st) return s_panel_type;               /* nothing found: the original panel */
     s_panel_type = BOARD_PANEL_ST7123;          /* M5Stack's fallback for 0x55 too */
     i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x55, .scl_speed_hz = 100000 };
     i2c_master_dev_handle_t dev;

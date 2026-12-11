@@ -6,9 +6,9 @@
 
 __attribute__((section(".papp_imports"), used))
 papp_import_t __papp_imports[] = {
-    { PAPP_IF_SYS, 1, PAPP_IMPORT_REQUIRED, 0 },     /* v2 for papp_local_time, v3 for papp_utc_time */
+    { PAPP_IF_SYS, 1, PAPP_IMPORT_REQUIRED, 0 },     /* v2 papp_local_time, v3 papp_utc_time, v4 papp_chip_rev */
     { PAPP_IF_MEM, 1, PAPP_IMPORT_REQUIRED, 0 },          /* v2 code memory checked at call */
-    { PAPP_IF_FS,  PAPP_IF_FS_VER,  PAPP_IMPORT_OPTIONAL, 0 },
+    { PAPP_IF_FS,  1,  PAPP_IMPORT_OPTIONAL, 0 },             /* v2 directories, v3 space checked at call */
     { PAPP_IF_DISP, 3, PAPP_IMPORT_OPTIONAL, 0 },             /* v3 present_ext; v4 blit checked at call */
     { PAPP_IF_AUDI, PAPP_IF_AUDI_VER, PAPP_IMPORT_OPTIONAL, 0 },
     { PAPP_IF_INPT, 1, PAPP_IMPORT_OPTIONAL, 0 },          /* v2 functions checked at call */
@@ -16,6 +16,13 @@ papp_import_t __papp_imports[] = {
     { PAPP_IF_UI, 1, PAPP_IMPORT_OPTIONAL, 0 },              /* v2 functions checked at call */
     { PAPP_IF_NET, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* launcher 0.29+ */
     { PAPP_IF_BLE, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* launcher 0.29+, boards with BLE */
+    { PAPP_IF_USBH, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* boards with a USB host port */
+    { PAPP_IF_PWR, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* battery and charging */
+    { PAPP_IF_HIDD, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* USB HID device on the device port */
+    { PAPP_IF_IRQ, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* GPIO pins, timers, interrupts (0.35+) */
+    { PAPP_IF_CODC, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* hardware JPEG (0.37+) */
+    { PAPP_IF_CAM, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* camera (0.39+, boards with one) */
+    { PAPP_IF_ESPN, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* ESP-NOW (0.39+, a C6 with launcher firmware) */
 };
 
 #define SYS ((const papp_if_sys_t *)__papp_imports[0].iface)
@@ -28,10 +35,24 @@ papp_import_t __papp_imports[] = {
 #define UI   ((const papp_if_ui_t *)__papp_imports[7].iface)
 #define NET  ((const papp_if_net_t *)__papp_imports[8].iface)
 #define BLE  ((const papp_if_ble_t *)__papp_imports[9].iface)
+#define USBH ((const papp_if_usbh_t *)__papp_imports[10].iface)
+#define PWR  ((const papp_if_pwr_t *)__papp_imports[11].iface)
+#define HIDD ((const papp_if_hidd_t *)__papp_imports[12].iface)
+#define IRQ  ((const papp_if_irq_t *)__papp_imports[13].iface)
+#define CODC ((const papp_if_codc_t *)__papp_imports[14].iface)
+#define CAM  ((const papp_if_cam_t *)__papp_imports[15].iface)
+#define ESPN ((const papp_if_espn_t *)__papp_imports[16].iface)
 
 const papp_if_sys_t *papp_if_sys(void) { return SYS; }
 const papp_if_mem_t *papp_if_mem(void) { return MEM; }
 const papp_if_fs_t  *papp_fs(void)     { return FS; }
+bool papp_fs_space(const char *path, uint64_t *total_bytes, uint64_t *free_bytes)
+{
+    if (!FS || FS->hdr.version < 3 ||
+        FS->hdr.size < offsetof(papp_if_fs_t, space) + sizeof(FS->space) || !FS->space)
+        return false;
+    return FS->space(path, total_bytes, free_bytes) == 0;
+}
 
 void papp_log(const char *fmt, ...)
 {
@@ -51,15 +72,35 @@ bool        papp_local_time(papp_datetime_t *out)
     return SYS->hdr.version >= 2 && SYS->local_time(out);
 }
 
+bool papp_random(void *buf, size_t len)
+{
+    if (SYS->hdr.version < 5 || !SYS->random) return false;
+    SYS->random(buf, len);
+    return true;
+}
+
 bool        papp_utc_time(int64_t *seconds)
 {
     return SYS->hdr.version >= 3 && SYS->utc_time(seconds);
 }
 
-void  *papp_alloc(size_t size, uint32_t caps, size_t align) { return MEM->alloc(size, caps, align); }
+int         papp_chip_rev(void)
+{
+    return SYS->hdr.version >= 4 ? SYS->chip_rev() : -1;
+}
+
+void  *papp_alloc(size_t size, uint32_t caps, size_t align)
+{
+    if ((caps & PAPP_MEM_LPRAM) && MEM->hdr.version < 3) return NULL;     /* an older launcher would give other memory */
+    return MEM->alloc(size, caps, align);
+}
 void  *papp_realloc(void *ptr, size_t size)                 { return MEM->realloc(ptr, size); }
 void   papp_free(void *ptr)                                 { MEM->free(ptr); }
-size_t papp_mem_free_size(uint32_t caps)                    { return MEM->free_size(caps); }
+size_t papp_mem_free_size(uint32_t caps)
+{
+    if ((caps & PAPP_MEM_LPRAM) && MEM->hdr.version < 3) return 0;
+    return MEM->free_size(caps);
+}
 void  *papp_code_alloc(size_t size)        { return MEM->hdr.version >= 2 ? MEM->code_alloc(size) : NULL; }
 void   papp_code_free(void *code)          { if (MEM->hdr.version >= 2) MEM->code_free(code); }
 int    papp_code_sync(void *code, size_t size)
@@ -91,6 +132,10 @@ int   papp_disp_blit(papp_surface_t *s, const papp_blit_t *b)
 int   papp_disp_fill(papp_surface_t *s, int x, int y, int w, int h, uint16_t color)
 {
     return DISP->hdr.version >= 4 ? DISP->fill(s, x, y, w, h, color) : PAPP_E_UNSUPPORTED;
+}
+int   papp_disp_blit_yuv(papp_surface_t *s, const papp_yuv_t *f)
+{
+    return DISP->hdr.version >= 5 ? DISP->blit_yuv(s, f) : PAPP_E_UNSUPPORTED;
 }
 int   papp_disp_present(papp_surface_t *s)                    { return DISP->present(s, 0); }
 int   papp_disp_touch(papp_surface_t *s, papp_touch_point_t *pts, int max)
@@ -131,9 +176,68 @@ uint16_t papp_input_modifiers(void)                   { return INPT ? INPT->modi
 bool     papp_input_poll_event(papp_input_event_t *e) { return INPT && INPT->poll_event(e); }
 void     papp_input_flush(void)                       { if (INPT) INPT->flush(); }
 
+bool papp_input_keyboard(void)
+{
+    return INPT && INPT->hdr.version >= 3 && INPT->keyboard ? INPT->keyboard() : false;
+}
+
 int papp_input_analog(int ch)
 {
     return INPT && INPT->hdr.version >= 2 ? INPT->analog(ch) : -1;
+}
+
+bool papp_input_joystick(int player, papp_joystick_t *out)
+{
+    if (INPT && INPT->hdr.version >= 4 && INPT->joystick) return INPT->joystick(player, out);
+    *out = (papp_joystick_t){ .hat = { -1, -1 } };
+    papp_gamepad_t g;
+    if (!papp_input_gamepad(player, &g)) return false;     /* an older launcher: the standard view */
+    static const uint8_t roles[6] = { PAPP_AXIS_X, PAPP_AXIS_Y, PAPP_AXIS_RX, PAPP_AXIS_RY, PAPP_AXIS_LT, PAPP_AXIS_RT };
+    const int16_t v[6] = { g.lx, g.ly, g.rx, g.ry, (int16_t)(g.lt - 32768), (int16_t)(g.rt - 32768) };
+    out->connected = 1;
+    out->naxes = 6;
+    for (int i = 0; i < 6; i++) { out->role[i] = roles[i]; out->axis[i] = v[i]; }
+    out->nbuttons = 20;
+    out->flags = PAPP_JOY_STD_BUTTONS;
+    out->buttons = g.buttons;
+    out->vid = g.vid;
+    out->pid = g.pid;
+    for (int i = 0; i < (int)sizeof(out->name) - 1 && g.name[i]; i++) out->name[i] = g.name[i];
+    return true;
+}
+
+bool papp_input_motion(int player, papp_motion_t *out)
+{
+    if (INPT && INPT->hdr.version >= 4 && INPT->motion) return INPT->motion(player, out);
+    *out = (papp_motion_t){ 0 };
+    return false;
+}
+
+bool papp_input_rumble(int player, uint16_t strong, uint16_t weak, uint32_t ms)
+{
+    return INPT && INPT->hdr.version >= 4 && INPT->rumble && INPT->rumble(player, strong, weak, ms);
+}
+
+bool papp_input_wheel_range(int player, uint16_t degrees)
+{
+    return INPT && INPT->hdr.version >= 5 && INPT->wheel_range && INPT->wheel_range(player, degrees);
+}
+
+bool papp_input_force(int player, int16_t force)
+{
+    return INPT && INPT->hdr.version >= 5 && INPT->force && INPT->force(player, force);
+}
+
+bool papp_input_spring(int player, int32_t strength)
+{
+    return INPT && INPT->hdr.version >= 5 && INPT->spring && INPT->spring(player, strength);
+}
+
+bool papp_input_mouse(papp_mouse_t *out)
+{
+    if (INPT && INPT->hdr.version >= 6 && INPT->mouse) return INPT->mouse(out);
+    *out = (papp_mouse_t){ 0 };
+    return false;
 }
 
 /* ── Threads ────────────────────────────────────────────────────────────── */
@@ -237,6 +341,22 @@ int papp_ui_wifi(void)
     return UI && UI->hdr.version >= 4 ? UI->wifi() : PAPP_E_UNSUPPORTED;
 }
 
+int papp_ui_open_app(const char *target, const char *arg)
+{
+    if (!UI || UI->hdr.version < 5 || !UI->open_app) return PAPP_E_UNSUPPORTED;
+    int e = UI->open_app(target, arg ? arg : "");
+    if (e != PAPP_E_OK) return e;
+    papp_exit(PAPP_EXIT_OPEN_APP);
+}
+
+int papp_ui_open_store(const char *app_id)
+{
+    if (!UI || UI->hdr.version < 5 || !UI->open_store) return PAPP_E_UNSUPPORTED;
+    int e = UI->open_store(app_id);
+    if (e != PAPP_E_OK) return e;
+    papp_exit(PAPP_EXIT_OPEN_APP);
+}
+
 /* ── NET ────────────────────────────────────────────────────────────────── */
 
 const papp_if_net_t *papp_net(void) { return NET; }
@@ -244,3 +364,37 @@ const papp_if_net_t *papp_net(void) { return NET; }
 /* ── BLE ────────────────────────────────────────────────────────────────── */
 
 const papp_if_ble_t *papp_ble(void) { return BLE; }
+const papp_if_usbh_t *papp_usbh(void) { return USBH; }
+const papp_if_pwr_t *papp_pwr(void) { return PWR; }
+const papp_if_hidd_t *papp_hidd(void) { return HIDD; }
+const papp_if_irq_t  *papp_irq(void)  { return IRQ; }
+const papp_if_codc_t *papp_codc(void) { return CODC; }
+const papp_if_cam_t  *papp_cam(void)  { return CAM; }
+const papp_if_espn_t *papp_espn(void) { return ESPN; }
+
+/* papp_irq_thread: a thread on the interrupt's core that calls fn per event until h is detached or the
+ * app is asked to exit */
+typedef struct { papp_irq_t *h; papp_irq_fn_t fn; void *arg; } irq_thr_t;
+
+static int irq_thread_main(void *p)
+{
+    irq_thr_t t = *(irq_thr_t *)p;
+    papp_free(p);
+    papp_irq_event_t ev;
+    int r;
+    while ((r = IRQ->wait(t.h, &ev, PAPP_WAIT_FOREVER)) == 1 || r == PAPP_E_TIMEOUT)
+        if (r == 1) t.fn(t.arg, &ev);
+    return 0;
+}
+
+papp_thread_t *papp_irq_thread(papp_irq_t *h, papp_irq_fn_t fn, void *arg, uint8_t prio)
+{
+    if (!IRQ || !h || !fn) return NULL;
+    irq_thr_t *t = papp_alloc(sizeof(*t), PAPP_MEM_FAST, 0);
+    if (!t) return NULL;
+    t->h = h; t->fn = fn; t->arg = arg;
+    papp_thread_cfg_t cfg = { .name = "papp_irq", .prio = prio, .core = (int8_t)IRQ->core(h) };
+    papp_thread_t *th = papp_thread_create(irq_thread_main, t, &cfg);
+    if (!th) papp_free(t);
+    return th;
+}

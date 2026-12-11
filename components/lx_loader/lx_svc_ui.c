@@ -8,6 +8,7 @@
  * it on the app's own task, so the game is frozen while it shows.
  */
 #include "lx_services.h"
+#include "lx_app.h"
 #include <string.h>
 #include "bsp.h"
 #include "esp_heap_caps.h"
@@ -70,6 +71,22 @@ static int ui_wifi(void)
     return r < 0 && lx_svc_exit_flag ? PAPP_E_EXIT : r;
 }
 
+static int ui_open_app(const char *target, const char *arg)
+{
+    SVC_ENTER();                        /* reads the card: a forced stop waits for it */
+    int r = lx_app_request_handoff(target, arg);
+    SVC_LEAVE();
+    return r;
+}
+
+static int ui_open_store(const char *app_id)
+{
+    SVC_ENTER();
+    int r = lx_app_request_store_open(app_id);
+    SVC_LEAVE();
+    return r;
+}
+
 const papp_if_ui_t lx_if_ui = {
     .hdr = { PAPP_IF_UI, PAPP_IF_UI_VER, sizeof(papp_if_ui_t) },
     .pick_file = ui_pick_file,
@@ -77,17 +94,38 @@ const papp_if_ui_t lx_if_ui = {
     .menu      = ui_menu,
     .volume    = ui_volume,
     .wifi      = ui_wifi,
+    .open_app  = ui_open_app,
+    .open_store = ui_open_store,
 };
 
 /* ── In-game overlay ───────────────────────────────────────────────────── */
 
 static volatile bool s_ovl_req, s_ovl_open;
 static int s_shot_in;                   /* presents until the screenshot */
+static volatile bool s_touch_ours;      /* a touch was made on a launcher screen */
 
 void lx_overlay_reset(void)
 {
     s_ovl_req = s_ovl_open = false;
     s_shot_in = 0;
+    s_touch_ours = false;
+}
+
+/* A launcher screen over the app (the pause menu, a UI call) holds only the
+ * task that opened it: the app's other threads run on and may read the touch.
+ * What is touched then is that screen, not the app, and so is the rest of a
+ * touch still down as the screen closes. */
+bool lx_ui_owns_touch(void)
+{
+    if (s_ovl_open || s_ui_depth) {
+        s_touch_ours = true;
+        return true;
+    }
+    if (!s_touch_ours) return false;
+    bsp_touch_point_t p[1];
+    if (bsp_touch_read(p, 1) > 0) return true;
+    s_touch_ours = false;
+    return false;
 }
 
 bool lx_app_overlay_request(void)
