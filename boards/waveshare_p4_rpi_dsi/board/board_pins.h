@@ -33,3 +33,10 @@
 
 #define BOARD_I2C_PORT      1       /* shared by the ATTINY88, FT5x06 and ES8311 */
 #define BOARD_AUDIO_RATE    48000
+
+/* IP101 Ethernet PHY (RJ45), wired as on Espressif's P4 Function EV board */
+#define BOARD_ETH_MDC       31
+#define BOARD_ETH_MDIO      52
+#define BOARD_ETH_RESET     51
+#define BOARD_ETH_CLOCK     50
+#define BOARD_ETH_PHY_ADDR  -1      /* found at start-up */
