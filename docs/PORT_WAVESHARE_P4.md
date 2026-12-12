@@ -34,7 +34,7 @@ The board facts come from the esp32-scummvm port, which runs on this hardware:
 | SD | slot 0, 4-bit, 39-44, LDO channel 4 | yes |
 | DSI PHY | LDO channel 3, 2500 mV | yes |
 | Flash / PSRAM | 16 MB QIO, 32 MB PSRAM at 200 MHz | mostly (DIO) |
-| USB host | HS root port only (the lower J8 USB-A, next to the Ethernet jack); the hub ports fail (no Transaction Translator in IDF) | - |
+| USB host | HS root port only (the lower J8 USB-A, next to the Ethernet jack); the other USB-A ports (on-board hub) are not seen at all, see "USB hub ports" below | - |
 | Wi-Fi / BLE | ESP32-C6 on SDIO, esp_hosted 2.12; BLE for apps after the C6 update to the release's 2.12.13 firmware (Settings > Update) | yes |
 | RTC, battery, buttons | none (BOOT button possible) | - |
 
@@ -147,6 +147,17 @@ Open: Quake (no game data on the test card), the HOME menu, sound and volume, po
    in `/sd/update/` must be refused.
 5. Software reboot, panic reboot and power cycle: the panel comes back each time.
 6. Backlight dimming (Settings brightness, idle dim).
+
+## USB hub ports (parked)
+
+Only the lower J8 USB-A port works. A pad in one of the other USB-A ports (behind the on-board hub)
+leaves no trace on the console: no new device, no hub, no error (checked 2026-12-12 on 0.43.0, which has
+the full-speed fallback for high-speed hubs: it never runs, because no hub appears on the launcher's
+port). So the hub is most likely not wired to the HS controller the launcher uses, but to the P4's
+second, full-speed USB 1.1 controller (or it needs a power-enable pin first). Not checked against
+Waveshare's schematic yet. If it is the FS controller: IDF's USB host can be installed there too
+(`usb_host_config_t.peripheral_map`); full speed is enough for pads and keyboards, but `lx_input_usb.c`
+(speed switching) and `lx_usbdisk` assume one port.
 
 ## Optional extras
 
