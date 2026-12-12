@@ -277,7 +277,7 @@ tests/board/smoke.py      Board regression: relocation test, test apps, crash re
   M5Stack Tab5 `m5stack_tab5` on **COM15** (`-B build_m5stack_tab5`; image "launcher_m5stack_tab5").
   Waveshare `waveshare_p4_rpi_dsi` (`-B build_waveshare_p4_rpi_dsi`; image "launcher_waveshare_p4_rpi_dsi"), tested on Linux:
   /dev/ttyACM0 = CH343 UART console and flashing, /dev/ttyACM1 = USB-Serial-JTAG (DevLink). Open the console without
-  changing DTR/RTS (that resets the board); USB host works on the lower USB-A port only (no hub TT in IDF).
+  changing DTR/RTS (that resets the board); USB host works on the lower USB-A port only (the on-board hub's ports never show up: probably on the FS controller, docs/PORT_WAVESHARE_P4.md).
   `managed_components/` is shared and esp_hosted differs per board: after building another board, add `reconfigure`.
   launcher/CMakeLists.txt turns off the component manager's new-version check (newer esp_hosted releases broke configure).
   Every managed component is pinned to an exact version in the idf_component.yml files (dependencies.lock is not in git,
