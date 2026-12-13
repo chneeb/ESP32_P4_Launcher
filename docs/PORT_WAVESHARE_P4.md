@@ -128,6 +128,14 @@ port to use), `docs/PORTING_GUIDE.md` (RGB888 panels, Linux ports, board notes) 
 on Linux and macOS (Windows unchanged). A serial monitor on the console port must not change DTR/RTS
 either.
 
+**DevLink over Wi-Fi** (Settings → Wi-Fi → DevLink, `papp_dev.py --host <ip>` with the PIN in `--token`
+or `PAPP_DEVLINK_TOKEN`) works on this board (checked on 0.43.0: `info`, `ls`, `shot`, `put`/`get` round
+trip at about 170 KB/s). The "USB" Type-C (DevLink) cable can then stay unplugged; the console Type-C stays
+for power, `idf.py flash` and the IDF log. The USB DevLink is still needed for anything before Wi-Fi is up
+(a crash or reset loop at start-up shows only on the console), for `papp_dev.py pin` (serial only; the PIN
+is also on the DevLink button), and when the board has no network. A launcher build can also go over
+Wi-Fi: `put` it to `/sd/update/launcher.bin`, then `reboot`.
+
 ## Phase 4: tests (PORTING_GUIDE §4)
 
 With ESP-IDF 5.5.6 and launcher 0.26.0, 2026-11-07. Done: 1 (`info`, `bootlog`, `shot`, colours
