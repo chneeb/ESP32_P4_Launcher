@@ -35,7 +35,7 @@ The board facts come from the esp32-scummvm port, which runs on this hardware:
 | DSI PHY | LDO channel 3, 2500 mV | yes |
 | Flash / PSRAM | 16 MB QIO, 32 MB PSRAM at 200 MHz | mostly (DIO) |
 | USB host | HS root port only (the lower J8 USB-A, next to the Ethernet jack); the other USB-A ports (on-board hub) are not seen at all, see "USB hub ports" below | - |
-| Ethernet | IP101 PHY on the RJ45 jack, RMII; MDC 31, MDIO 52, reset 51, clock 50 (components/eth_ip101); untested on the board | yes |
+| Ethernet | IP101 PHY on the RJ45 jack, RMII; MDC 31, MDIO 52, reset 51, clock 50 (components/eth_ip101); the PHY is found at start-up ("IP101 Ethernet started", 0.43.0), a link with a cable not tested yet | yes |
 | Wi-Fi / BLE | ESP32-C6 on SDIO, esp_hosted 2.12; BLE for apps after the C6 update to the release's 2.12.13 firmware (Settings > Update) | yes |
 | RTC, battery | none | - |
 | Buttons | NES/SNES Classic Mini controller on the I2C connector (0x52, hot-plug), P1 board pad | - |
