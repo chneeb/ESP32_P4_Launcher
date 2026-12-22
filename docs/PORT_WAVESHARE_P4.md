@@ -36,7 +36,7 @@ The board facts come from the esp32-scummvm port, which runs on this hardware:
 | Flash / PSRAM | 16 MB QIO, 32 MB PSRAM at 200 MHz | mostly (DIO) |
 | USB host | HS root port only (the lower J8 USB-A, next to the Ethernet jack); the other USB-A ports (on-board hub) are not seen at all, see "USB hub ports" below | - |
 | Ethernet | IP101 PHY on the RJ45 jack, RMII; MDC 31, MDIO 52, reset 51, clock 50 (components/eth_ip101); the PHY is found at start-up ("IP101 Ethernet started", 0.43.0), a link with a cable not tested yet | yes |
-| Wi-Fi / BLE | ESP32-C6 on SDIO, esp_hosted 2.12; BLE for apps after the C6 update to the release's 2.12.13 firmware (Settings > Update) | yes |
+| Wi-Fi / BLE | ESP32-C6 on SDIO, esp_hosted 3.1 since 0.52 (SDIO pins as the Waveshare 7B, upstream's SDIO network profile; 2.12 before, which fails with the 128-byte L2 cache lines of 0.47+); C6 on the release's 2.12.13 firmware; Bluetooth = Bluedroid as on the other boards, BLE for apps through the C6 (scan tested) | yes |
 | RTC, battery | none | - |
 | Buttons | NES/SNES Classic Mini controller on the I2C connector (0x52, hot-plug), P1 board pad | - |
 
@@ -48,7 +48,7 @@ The board facts come from the esp32-scummvm port, which runs on this hardware:
    console on the other Type-C. Check that `papp_dev.py info` answers there.
 3. ESP32-C6: Function EV board SDIO wiring (CLK 18, CMD 19, D0-D3 14-17, reset 54) is assumed
    (`CONFIG_ESP_HOSTED_P4_DEV_BOARD_FUNC_BOARD`). Read the slave firmware version from the boot log and
-   pin esp_hosted to match: 2.0.17 as on the 4.3", or 2.12 as on the 7" (the current choice).
+   pin esp_hosted to match: 2.0.17 as on the 4.3", or 2.12 as on the 7" (the choice until 0.52; now 3.1 as the 7B).
 4. The private `esp_lcd_dsi_bus_t` layout (`bus_id`, `hal`) was checked against IDF 5.5.2's
    and 5.5.6's `esp_lcd/dsi/mipi_dsi_priv.h` (the same in both); recheck it on any IDF upgrade.
    5.5.6 renames the DPI `on_refresh_done` callback to `on_frame_buf_complete` (the old name is kept

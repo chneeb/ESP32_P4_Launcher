@@ -49,7 +49,7 @@
  "tool.controller_test": {"store": false, "category": "tools", "description": "Shows every axis, hat and button of a gamepad, flight stick, throttle or wheel; motion and rumble"},
  "tool.internet_archive": {"category": "tools", "description": "Internet Archive: browse and search archive.org collections, download files, play ROMs with their emulator"},
  "tool.files":      {"category": "tools", "description": "Two-pane file manager for SD, USB drives, floppies and ISO discs: copy, text preview, open with apps"},
- "tool.muedit":     {"category": "tools", "description": "muEdit: touch and controller text editor for files on the SD card"},
+ "tool.muedit":     {"category": "tools", "description": "muEdit: touch and controller text editor for files on the SD card and USB drives"},
  "tool.player":     {"category": "tools", "description": "Media Player: videos, music and photos from the SD card (MP4, MOV, M4A, MP3, AAC, JPEG; launcher 0.40+)", "needs": ["h264"]},
  "tool.speedtest": {"category": "tools", "description": "Internet speed test with PSRAM, SRAM, SD card and USB drive targets"}
 }
