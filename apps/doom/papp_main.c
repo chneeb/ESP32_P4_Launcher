@@ -104,14 +104,19 @@ int app_entry(const app_services_t *svc)
     SCREENHEIGHT = 200;
 
     /* Set up Doom command-line arguments */
-    static char *doom_argv[] = {
+    /* + the app's arguments: "-- -timedemo demo1" ends with the frame rate */
+    extern int v1_argc;
+    extern char **v1_argv;
+    static char *doom_argv[16] = {
         "doom",
         "-save", "/sd/saves/doom",
         "-iwad", "/sd/roms/doom/doom.wad",
-        NULL
     };
+    int dargc = 5;
+    for (int i = 1; i < v1_argc && dargc < 15; i++) doom_argv[dargc++] = v1_argv[i];
+    doom_argv[dargc] = NULL;
     myargv = doom_argv;
-    myargc = 5;
+    myargc = dargc;
 
     /* Run game on this thread (setjmp for emergency exit) */
     if (setjmp(s_exit_jmp) == 0) {

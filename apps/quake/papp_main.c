@@ -82,10 +82,16 @@ static void *s_game_task_handle = NULL;
 static void quake_game_task(void *arg)
 {
     (void)arg;
-    static char *quake_argv[] = { "quake", NULL };
+    /* The app's arguments go to Quake's command line: "-- +timedemo demo1" prints the frame rate */
+    extern int v1_argc;
+    extern char **v1_argv;
+    static char *quake_argv[16] = { "quake" };
+    int qargc = 1;
+    for (int i = 1; i < v1_argc && qargc < 15; i++) quake_argv[qargc++] = v1_argv[i];
+    quake_argv[qargc] = NULL;
 
     if (setjmp(s_exit_jmp) == 0) {
-        esp32_quake_main(1, quake_argv, "/sd/roms/quake",
+        esp32_quake_main(qargc, quake_argv, "/sd/roms/quake",
                          "/sd/roms/quake/id1/pak0.pak", 0, NULL);
     }
     s_game_done = 1;

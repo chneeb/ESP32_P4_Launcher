@@ -398,7 +398,7 @@ void D_DrawZSpans (espan_t *pspan)
 	int				izi;
 	short			*pdest;
 	unsigned		ltemp;
-	double			zi;
+	float			zi;		// P4: float (was double): only the top 16 bits of zi * 2^31 are stored
 	float			du, dv;
 
 // FIXME: check for clamping/range problems

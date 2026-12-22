@@ -530,6 +530,7 @@ static void net_info(papp_net_info_t *o)
 static int net_scan(papp_net_ap_t *out, int max, uint32_t timeout_ms)
 {
     if (!out || max <= 0) return PAPP_E_ARG;
+    if (lx_net_espnow_only()) return PAPP_E_UNSUPPORTED;
     SVC_ENTER();
     int r = hold();
     if (!r) {
@@ -1282,9 +1283,8 @@ int lx_svc_net_end_run(void)
             slot_close(&s_socks[i]);
             n++;
         }
-    if (s_held) {
-        s_held = false;
-        lx_net_app_release();
-    }
+    s_held = false;
+    /* A policy setter can precede the first NET/ESPN hold. */
+    lx_net_app_release();
     return n;
 }

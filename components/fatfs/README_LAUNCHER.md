@@ -29,7 +29,10 @@ moves the card to the 1-bit bus, which needs only D0, and repeats the transfer o
 stays 1-bit until the next boot. `ff_sdmmc_bus_fell_back()` reports it; Settings and DevLink `info`
 (`sd_1bit`) show it.
 
-Seen on a Guition 7" with a v3.2 chip, probably a bad contact on D1–D3. After a multi-block write the
+Seen on a Guition 7" with a v3.2 chip, probably a bad contact on D1–D3. Checked on 17 Dec 2026: the failure is a
+data CRC error (0x109) on a 4-bit CMD25 write. It happened during Wi-Fi downloads, and just as often during a USB
+(DevLink) write with the C6 idle. It still happened at 20 MHz on 4 bits. Reads never failed, and 1-bit writes never
+failed. So it is that board or card, not the C6 sharing the controller. After a multi-block write the
 card doesn't answer the controller's automatic STOP and stays in the receive state. Every later write
 then times out (0x107, card status 0x...d00) until a reboot. The recovery:
 
@@ -54,3 +57,13 @@ The fallback calls three functions from IDF's sdmmc component that its headers d
 
 Copy the new version's `components/fatfs` here (without test_apps, host_test, test_fatfsgen), make the
 two `ffconf.h` changes, and carry the diskio_sdmmc changes over (they are marked "launcher").
+
+- `ff_diskio_register_sdmmc` gives the card a fixed 16 KB PSRAM bounce buffer (`host.dma_aligned_buffer`, 128-byte
+  aligned) when it has none. Without it IDF allocates an internal DMA buffer for every transfer of a buffer that is not
+  cache-line aligned (FatFS's sector window, apps' buffers); during Wi-Fi downloads esp_hosted holds that RAM and the
+  allocation failed (0x101), so the write redone after a 4-bit -> 1-bit fallback was lost (17 Dec 2026, Store data pack
+  on the 7" v3). Redo this when moving to another IDF version.
+- USB SD (docs/USB_SD_STORAGE.md): `vfs/vfs_fat_sdmmc.c` `lx_fat_sdcard_detach_for_usb()` (declared in `vfs/esp_vfs_fat.h`)
+  unmounts FatFS and the VFS path but keeps the card and its diskio registration; `diskio/diskio_sdmmc.c`
+  `ff_sdmmc_card_read()` / `ff_sdmmc_card_write()` (declared in `diskio_sdmmc.h`) give the USB drive mode the same
+  recovery as FatFS's transfers. Without them the v3.2 7"'s first 4-bit write timeout ended the PC's copy after 4 KB.

@@ -30,9 +30,22 @@ QUIET = ["-Wno-format", "-Wno-unused-variable", "-Wno-unused-function", "-Wno-un
 
 
 def build(name, game_srcs, includes, defines=(), menu_button="PAPP_BTN_X", volume_button="0",
-          rename_main=False, extra_cflags=(), extra_ldflags=(), icon_dir=None, title=None, stack=32768):
-    """game_srcs: engine + glue .c files. includes: the game's compat dir first."""
+          rename_main=False, extra_cflags=(), extra_ldflags=(), icon_dir=None, title=None, stack=32768, perf=False):
+    """game_srcs: engine + glue .c files. includes: the game's compat dir first.
+    perf: link v1_pipe.c (frames converted + presented on core 1, buffers in SRAM, L2 autoload) and
+    v1_prof.c (sampling profiler: QPROF=1 in the environment; QPROF=direct starts its timer from the game
+    thread). Q_AUTOLOAD=0|1|2 in the environment = v1_pipe.c's autoload choice."""
     defs = ["-DPAPP_APP_SIDE=1", "-Dpapp_exit_requested=v1_exit_requested"] + list(defines)
+    if perf:
+        game_srcs = list(game_srcs) + [os.path.join(HERE, "v1_pipe.c"), os.path.join(HERE, "v1_prof.c")]
+        qprof = os.environ.get("QPROF")
+        if qprof:
+            defs.append("-DQPROF")
+            extra_ldflags = list(extra_ldflags) + ["-Wl,--wrap=__muldf3"]
+        if qprof == "direct":
+            defs.append("-DQPROF_DIRECT")
+        if os.environ.get("Q_AUTOLOAD"):
+            defs.append("-DQ_AUTOLOAD=" + os.environ["Q_AUTOLOAD"])
     if rename_main:
         defs.append("-Dmain=v1_game_main")
     host = os.path.join(HERE, "v1_host.c")

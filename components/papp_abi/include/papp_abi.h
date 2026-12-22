@@ -181,12 +181,16 @@ typedef struct {
 /* ── MEM interface ──────────────────────────────────────────────────────── */
 
 #define PAPP_IF_MEM       PAPP_FOURCC('M', 'E', 'M', ' ')
-#define PAPP_IF_MEM_VER   3           /* v2: code_alloc / code_free / code_sync; v3: PAPP_MEM_LPRAM */
+#define PAPP_IF_MEM_VER   4           /* v2: code_alloc / code_free / code_sync; v3: PAPP_MEM_LPRAM;
+                                       * v4: cache_autoload */
 
 /* Abstract capabilities — mapped by the launcher, never ESP-IDF values. */
 #define PAPP_MEM_ANY      0u
 #define PAPP_MEM_FAST     (1u << 0)   /* internal SRAM                       */
-#define PAPP_MEM_DMA      (1u << 1)   /* usable by DMA / PPA (64 B aligned)  */
+#define PAPP_MEM_DMA      (1u << 1)   /* usable by DMA / PPA (cache-line aligned) */
+/* Align an app's own buffers for DMA (SD reads, PPA, JPEG) to this: the PSRAM cache line is 64 or
+ * 128 bytes depending on the launcher's build, and 128 covers both. PAPP_MEM_DMA does it already. */
+#define PAPP_CACHE_LINE   128
 #define PAPP_MEM_LARGE    (1u << 2)   /* PSRAM                               */
 #define PAPP_MEM_LPRAM    (1u << 3)   /* v3: the P4's low-power RAM, ~30 KB, about 50x slower than
                                        * SRAM (uncached): only for data that is rarely touched. Never
@@ -204,7 +208,16 @@ typedef struct {
     void *(*code_alloc)(size_t size);
     void  (*code_free)(void *code);
     int   (*code_sync)(void *code, size_t size);     /* PAPP_E_OK, PAPP_E_ARG */
+    /* v4: the L2 cache's autoload over a PSRAM range: on a miss there the L2 also fetches the
+     * following lines. Faster for data read in order (textures, frame buffers, streamed tables),
+     * slower for scattered reads (a miss takes ~50% longer), so measure before keeping it.
+     * slot 0..PAPP_MEM_AUTOLOAD_SLOTS-1, one range each; size 0 = that slot off; addr NULL with
+     * size != 0 = all of the PSRAM. Turned off when the app ends. While any slot is on, the L2's
+     * manual preload doesn't finish (nothing in the SDK uses it). */
+    int   (*cache_autoload)(int slot, const void *addr, size_t size);  /* PAPP_E_OK, PAPP_E_ARG */
 } papp_if_mem_t;
+
+#define PAPP_MEM_AUTOLOAD_SLOTS 3
 
 /* ── FS interface ───────────────────────────────────────────────────────── */
 
@@ -247,7 +260,8 @@ typedef struct {
     papp_dir_t *(*opendir)(const char *path);            /* NULL: missing / no slot */
     int     (*readdir)(papp_dir_t *d, papp_dirent_t *out);   /* 1 an entry, 0 the end ("." and ".." left out) */
     void    (*closedir)(papp_dir_t *d);
-    /* v3. 0 on success; paths are mount points such as "/sd" or "/usb". */
+    /* v3. 0 on success; paths are mount points such as "/sd" or "/usb".
+     * Every path may name the first USB drive "/usb0" as well as "/usb" (launcher 0.47+). */
     int     (*space)(const char *path, uint64_t *total_bytes, uint64_t *free_bytes);
 } papp_if_fs_t;
 
@@ -398,6 +412,20 @@ typedef struct {
     void                 (*clear)(papp_audio_stream_t *s);
     void                 (*stats)(papp_audio_stream_t *s, papp_audio_stats_t *out);
 } papp_if_audi_t;
+
+/* ── MICR interface ─────────────────────────────────────────────────────── */
+#define PAPP_IF_MICR      PAPP_FOURCC('M', 'I', 'C', 'R')
+#define PAPP_IF_MICR_VER  1
+typedef struct papp_mic_stream papp_mic_stream_t;
+typedef struct {
+    papp_iface_hdr_t hdr;
+    bool     (*available)(void);
+    uint32_t (*sample_rate)(void);
+    /* On success, returns a stream and writes its actual source rate. */
+    papp_mic_stream_t *(*open)(int gain_db, uint32_t *sample_rate);
+    size_t   (*read)(papp_mic_stream_t *s, int16_t *mono, size_t frames, uint32_t timeout_ms);
+    void     (*close)(papp_mic_stream_t *s);
+} papp_if_micr_t;
 
 /* ── INPT interface ─────────────────────────────────────────────────────── */
 
@@ -657,7 +685,7 @@ typedef struct {
  * next present. They return early (CANCEL) when the app is asked to exit. */
 
 #define PAPP_IF_UI        PAPP_FOURCC('U', 'I', ' ', ' ')
-#define PAPP_IF_UI_VER    5      /* v2: menu, v3: volume, v4: wifi, v5: open_app / open_store (hand-offs) */
+#define PAPP_IF_UI_VER    6      /* v2: menu, v3: volume, v4: wifi, v5: app/store hand-off, v6: return-to-caller hand-off */
 
 typedef struct {
     const char *title;           /* header, e.g. "NES"                               */
@@ -712,7 +740,8 @@ typedef struct {
     int  (*wifi)(void);
     /* v5: queue a hand-off to another app; the caller then exits with PAPP_EXIT_OPEN_APP
      * (papp_ui_open_app does both). target = an app id ("emu.nes": the installed app with that
-     * manifest id, wherever it is in /sd/apps) or the path of a .papp under /sd/apps/. arg ("" =
+     * manifest id, wherever it is in /sd/apps, then on USB drives' apps/: 0.47+) or the path of a
+     * .papp under /sd/apps/ (0.47+: or /usb[1-3]/apps/). arg ("" =
      * none) becomes the new app's argv[1]. Checked here, so the caller keeps running on an
      * error: PAPP_E_ARG (bad target or arg over 255 chars), PAPP_E_NOT_FOUND (not installed),
      * PAPP_E_LIMIT (a hand-off already queued). If the new app then fails to load, the home
@@ -722,6 +751,11 @@ typedef struct {
      * PAPP_EXIT_OPEN_APP: the launcher's home screen opens the Store on that page.
      * PAPP_E_ARG (bad id), PAPP_E_LIMIT (something already queued). */
     int  (*open_store)(const char *app_id);
+    /* v6: open_app, then start this app again with return_arg as argv[1] when the other
+     * app exits by itself with code 0 (also when it fails to start). A crash, an error
+     * code, HOME -> Quit or a DevLink stop go home instead. Only the first caller of a
+     * chain is kept. The app saves any state it wants back before calling this. */
+    int  (*open_app_return)(const char *target, const char *arg, const char *return_arg);
 } papp_if_ui_t;
 
 #define PAPP_EXIT_OPEN_APP 0x4F50454E   /* 'OPEN': exit, then run what UI v5 open_app / open_store queued */
@@ -1069,11 +1103,16 @@ typedef struct {
  * the app leaves open are closed when it exits. The port runs at full speed (12 Mbit/s). */
 
 #define PAPP_IF_USBH      PAPP_FOURCC('U', 'S', 'B', 'H')
-#define PAPP_IF_USBH_VER  2      /* v2: selective endpoint claims */
+#define PAPP_IF_USBH_VER  3      /* v2 selective endpoint claims; v3 isochronous transfers */
 
 #define PAPP_USBH_MAX_DEVS 4             /* open at once                                */
 
 typedef struct papp_usb_dev papp_usb_dev_t;
+typedef struct {
+    uint16_t bytes;
+    uint16_t actual_bytes;
+    int32_t status;
+} papp_usb_iso_packet_t;
 
 typedef struct {
     uint8_t  addr;                       /* bus address: what open() takes              */
@@ -1110,6 +1149,10 @@ typedef struct {
     /* Claims one endpoint at a time, allowing channel-limited hosts to skip unused endpoints.
      * May be called repeatedly for different endpoints on the same interface/alternate setting. */
     int   (*claim_endpoint)(papp_usb_dev_t *d, uint8_t interface, uint8_t alt, uint8_t ep);
+    /* v3: bounded isochronous IN batch; bytes[] are requested packet lengths. */
+    int   (*transfer_iso)(papp_usb_dev_t *d, uint8_t ep, void *data,
+                          papp_usb_iso_packet_t *packets, uint16_t packet_count,
+                          uint32_t timeout_ms);
 } papp_if_usbh_t;
 
 /* ── PWR interface ──────────────────────────────────────────────────────── */
@@ -1615,7 +1658,7 @@ typedef struct {
  * for the run, like NET; teardown stops ESP-NOW and forgets the peers. */
 
 #define PAPP_IF_ESPN      PAPP_FOURCC('E', 'S', 'P', 'N')
-#define PAPP_IF_ESPN_VER  1
+#define PAPP_IF_ESPN_VER  2     /* v2: persistent scan-free mode control */
 
 #define PAPP_ESPN_MAX_LEN     1470       /* a packet's data, at most (ESP-NOW v2)                        */
 #define PAPP_ESPN_V1_LEN      250        /* what every ESP-NOW peer takes                                */
@@ -1710,6 +1753,12 @@ typedef struct {
      * (start() sets 24 Mbps; PAPP_ESPN_RATE_1M = ESP-NOW's own, for the longest range).
      * PAPP_E_OK, PAPP_E_ARG, PAPP_E_UNSUPPORTED (not started). The receiver needs no setting. */
     int  (*set_rate)(const uint8_t mac[6], uint8_t rate);
+    /* v2, optional: effective policy, 0 normal or 1 only. Negative PAPP_E_* on error.
+     * set_only overrides it for this run only. Call before start() or after stop().
+     * Explicit user choice in the app is recommended: this disconnects normal Wi-Fi.
+     * On success the radio is ready for a new start(channel). */
+    int  (*get_only)(void);
+    int  (*set_only)(bool enabled);
 } papp_if_espn_t;
 
 /* A codec module (/sd/launcher/codecs/<codec>.papp, built with papp_build --module): a PAPP image whose entry

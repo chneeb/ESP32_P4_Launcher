@@ -233,6 +233,15 @@ esp_err_t esp_vfs_fat_sdmmc_unmount(void) __attribute__((deprecated("Please use 
  */
 esp_err_t esp_vfs_fat_sdcard_unmount(const char* base_path, sdmmc_card_t *card);
 
+/* Launcher extension: detach a mounted filesystem without powering down or
+ * freeing its card. ONLY for the isolated USB storage boot, before other
+ * filesystem clients start. All files must be closed. The card and host remain
+ * owned by the caller until reboot; do not use the normal BSP unmount after
+ * this call, even on failure. Never remount in the same boot. The card stays
+ * registered with diskio_sdmmc for ff_sdmmc_card_read / ff_sdmmc_card_write. */
+esp_err_t lx_fat_sdcard_detach_for_usb(const char *base_path, sdmmc_card_t **out_card);
+
+
 /**
  * @brief Format FAT filesystem with given configuration
  *

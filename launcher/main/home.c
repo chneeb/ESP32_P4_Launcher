@@ -8,8 +8,8 @@
  * happen on the home task. While an app runs the task only waits: the app
  * owns the display and input, and the home screen is redrawn when it exits.
  *
- * Apps: /sd/apps/<dir>/<file>.papp, named by their manifest, with an optional
- * /sd/apps/<dir>/icon.png (any size; shown at 88x88). Gamepad / keyboard move
+ * Apps: /sd/apps or /usb[1-3]/apps/<dir>/<file>.papp, named by their manifest, with an optional
+ * icon.png beside the package. Gamepad / keyboard move
  * the focus to the nearest item in the direction pressed; A / Enter starts.
  *
  * Folders: a directory in /sd/apps with no .papp in it, holding app directories
@@ -20,9 +20,11 @@
  * and removes apps; its tile shows how many updates are waiting.
  */
 #include "home.h"
+#include "usb_storage.h"
 #include "esp_attr.h"     /* EXT_RAM_BSS_ATTR */
 #include "home_ui.h"
 #include "store.h"
+#include "setup.h"
 #include "bsp.h"
 #include "lx_app.h"
 #include "lx_audio.h"
@@ -89,7 +91,7 @@ static int s_napps;             /* entries in s_apps */
 static int s_apps_cap;          /* entries allocated; grows by APPS_STEP */
 static int s_ninstalled;        /* of them, apps */
 static char s_folder[MAX_NAME + 8];     /* folder on screen, "" = main page */
-static char s_files_app[160];   /* the Files app: opened by the SD card panel, not a tile */
+static char s_files_app[160];   /* also opened by the SD card panel */
 static char s_last[160];        /* last launched .papp */
 
 static lv_display_t *s_disp;
@@ -102,6 +104,10 @@ static lv_obj_t *s_sd_title;     /* "SD Card (4-bit)"; orange "(1-bit)" = 4-bit 
 static lv_obj_t *s_sys_cpu, *s_sys_sram, *s_sys_psram, *s_sys_temp, *s_sys_pads, *s_sys_state;
 static lv_obj_t *s_vol_slider, *s_bri_slider, *s_vol_val, *s_bri_val, *s_info;
 static lv_obj_t *s_eject_btn;    /* Settings: Eject USB, shown while a drive is mounted */
+static lv_obj_t *s_setup_btn;    /* Settings: Run setup (setup.c) */
+static void on_setup_click(lv_event_t *ev);
+static lv_obj_t *s_usb_storage_btn;
+static void on_usb_storage_click(lv_event_t *ev);
 static lv_obj_t *s_sd_btn, *s_sd_btn_text, *s_off_btn;   /* Settings: Unmount / Mount SD, Shut down */
 static lv_obj_t *s_sd_box, *s_sd_box_text;              /* their dialog */
 static volatile bool s_sd_busy;  /* a task mounts / probes the card: the UI leaves /sd alone */
@@ -112,6 +118,8 @@ static uint32_t s_web_seen;      /* file manager + DevLink changes already on th
 static uint32_t files_changed(void);
 static temperature_sensor_handle_t s_tsens;
 static char s_launch[160];      /* set by a click; launched by the task loop */
+static void *s_launch_image;    /* verified Store download for a one-time PSRAM launch */
+static size_t s_launch_image_len;
 static int s_volume = 60, s_brightness = 100;
 static bool s_show_dev;          /* show PAPP_MF_HIDDEN apps */
 static bool s_bat_fitted;        /* BSP_CAP_BATTERY_ASK boards: Settings says a battery is fitted */
@@ -237,8 +245,6 @@ static bool scan_app(const char *dir, const char *parent)
             e->hidden = m.flags & PAPP_MF_HIDDEN;
             if (strcmp(m.id, "tool.files") == 0) {
                 snprintf(s_files_app, sizeof(s_files_app), "%s", e->path);
-                found = true;
-                break;
             }
         } else {
             snprintf(e->name, sizeof(e->name), "%.*s", (int)(n - 5), fe->d_name);
@@ -282,9 +288,9 @@ static void scan_dir(const char *base, const char *parent)
     closedir(d);
 }
 
-/* The Community folder is always on the home screen, so users know where shared apps
- * go (the Store installs them there). Made once per boot when the card has none. Its
- * icon and the Store's are built into the launcher and written to the card for LVGL. */
+/* The Store's icon, and the Community folder's when a card has that folder (community apps
+ * used to be installed there; now they go to their category's folder, so it is no longer
+ * made), are built into the launcher and written to the card for LVGL. */
 extern const uint8_t folder_community_png_start[] asm("_binary_folder_community_png_start");
 extern const uint8_t folder_community_png_end[] asm("_binary_folder_community_png_end");
 extern const uint8_t store_png_start[] asm("_binary_store_png_start");
@@ -312,7 +318,7 @@ static void community_folder(void)
     mkdir("/sd/launcher", 0775);
     embedded_file(STORE_ICON, store_png_start, store_png_end, false);
     const char *dir = APPS_DIR "/" LX_APPSTORE_COMMUNITY;
-    if (stat(dir, &st) != 0 && mkdir(dir, 0775) != 0) return;
+    if (stat(dir, &st) != 0) return;
     embedded_file(APPS_DIR "/" LX_APPSTORE_COMMUNITY "/icon.png", folder_community_png_start,
                   folder_community_png_end, true);
 }
@@ -324,6 +330,15 @@ static void scan_apps(void)
     s_files_app[0] = 0;
     if (!apps_room()) return;
     scan_dir(APPS_DIR, "");
+    for (unsigned i = 0; i < LX_USBDISK_MAX_DEVICES && apps_room(); i++) {
+        lx_usbdisk_info_t usb;
+        lx_usbdisk_info_at(i, &usb);
+        if (!usb.mounted) continue;
+        char root[16];
+        if (i == 0) snprintf(root, sizeof(root), "/usb/apps");
+        else snprintf(root, sizeof(root), "/usb%u/apps", i);
+        scan_dir(root, "");
+    }
     bool here = false;
     for (int i = 0; i < s_napps; i++) here |= s_apps[i].is_folder && strcmp(s_apps[i].name, s_folder) == 0;
     if (!here) s_folder[0] = 0;
@@ -528,6 +543,9 @@ static lv_obj_t *app_tile(lv_obj_t *parent, app_entry_t *e, bool menu)
     return t;
 }
 
+static void on_setup_click(lv_event_t *ev) { setup_open(0); }
+static lv_obj_t *wifi_button(lv_obj_t *parent, int x, int y, int w, const char *text, lv_event_cb_t cb);
+
 static void build_grid(void)
 {
     lv_obj_clean(s_grid);
@@ -558,6 +576,11 @@ static void build_grid(void)
         lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(l, s_folder[0] ? 700 : 560);
         lv_obj_set_style_pad_top(l, 40, 0);
+        if (!s_folder[0]) {             /* the first-start setup: storage, network, clock (setup.c) */
+            lv_label_set_text(l, "No apps on the SD card yet: open the Store to get some, or run the setup.");
+            lv_obj_t *b = wifi_button(s_grid, 0, 0, 200, LV_SYMBOL_SETTINGS " Set up", on_setup_click);
+            lv_obj_set_style_margin_top(b, 40, 0);
+        }
     }
     if (s_folder[0]) {
         char buf[48];
@@ -850,7 +873,7 @@ static int64_t s_map_since;
  * "A=x,y,r" or "L1=x,y,rx,ry", tools/make_pad_pictures.py); the step's button gets a ring */
 #define PADS_DIR "/sd/config/pads"
 static lv_obj_t *s_map_pic, *s_map_ring;
-static struct { char fn[8]; int16_t x, y, rx, ry; } s_map_pos[24];
+static EXT_RAM_BSS_ATTR struct { char fn[8]; int16_t x, y, rx, ry; } s_map_pos[24];
 static int s_map_npos;
 
 static const char *map_fn_name(int bit)
@@ -982,14 +1005,14 @@ static void map_begin(void)
  * spring=, applied at once), then the button mapping if asked */
 /* popup menu actions (on_menu_item) */
 enum { ACT_CLOSE, ACT_OPEN, ACT_RENAME, ACT_DELETE, ACT_DELETE_YES, ACT_PICK, ACT_OUT, ACT_NEW_MOVE, ACT_FORGET,
-       ACT_STORE_OPEN, ACT_WHEEL_ROT, ACT_WHEEL_SPRING, ACT_WHEEL_MAP, ACT_WHEEL_DONE,
+       ACT_STORE_OPEN, ACT_REMOVE, ACT_REMOVE_YES, ACT_WHEEL_ROT, ACT_WHEEL_SPRING, ACT_WHEEL_MAP, ACT_WHEEL_DONE,
        ACT_TO_FOLDER /* last: + folder index */ };
 static const uint16_t k_wheel_rot[] = { 200, 500, 900 };
 static const struct { int pct; const char *name; } k_wheel_spring[] = {
     { 0, "Off" }, { 25, "Light" }, { 50, "Medium" }, { 75, "Strong" },
 };
 static void menu_open(const char *title, const char *text, int items);
-static void menu_add(const char *text, int act);
+static lv_obj_t *menu_add(const char *text, int act);
 
 static void wheel_menu(void)
 {
@@ -1142,6 +1165,7 @@ static void on_bat_switch(lv_event_t *ev)
 /* ── Wi-Fi screens ───────────────────────────────────────────── */
 
 static lv_obj_t *s_wifi_btn, *s_wifi_scr, *s_wifi_status, *s_wifi_list, *s_wifi_tz, *s_wifi_chip;
+static lv_obj_t *s_wifi_mode, *s_wifi_mode_note;
 static lv_obj_t *s_wifi_scan, *s_wifi_forget, *s_wifi_back, *s_pw_scr, *s_pw_title, *s_pw_text;
 static lv_obj_t *s_pw_kb, *s_find_kb;   /* the on-screen keyboards (onscreen_keyboards) */
 static lv_obj_t *s_web_btn, *s_web_info, *s_dl_btn, *s_dl_info;
@@ -1151,48 +1175,118 @@ static void kb_shape(lv_obj_t *kb);
 static lv_obj_t *screen_keyboard(void);
 static void kb_move(lv_obj_t *kb, uint32_t key);
 static void kb_enter(lv_obj_t *kb);
-static bool s_wifi_scanning;
-enum { PW_WIFI, PW_NEW_FOLDER, PW_RENAME };     /* s_pw_scr also asks for folder names */
+static bool s_wifi_scanning, s_wifi_mode_waiting;
+enum { PW_WIFI, PW_NEW_FOLDER, PW_RENAME, PW_CB };  /* s_pw_scr also asks for folder names, and for ui_ask_text */
+static void (*s_pw_cb)(const char *text);
 static int s_pw_mode;
 static void folder_name_done(const char *name);
 static EXT_RAM_BSS_ATTR lx_net_ap_t s_wifi_aps[LX_NET_MAX_APS];
 static int s_wifi_sel;
+
+static bool wifi_locked(void) { return lx_net_espnow_only() || lx_net_mode_pending(); }
+
+/* Empty the network list. A focused row goes with it, so it is forgotten; a focused button keeps its
+   state for wifi_focus() to move (focus_clear_list() here left its frame on beside the new one) */
+static void wifi_list_clean(void)
+{
+    if (s_focused && lv_obj_get_parent(s_focused) == s_wifi_list) s_focused = NULL;
+    lv_obj_clean(s_wifi_list);
+}
 
 static void wifi_focus(void)
 {
     /* Keep the focus on a button across a scan; list rows are rebuilt by it */
     lv_obj_t *keep = s_focused;
     bool fixed = keep == s_wifi_back || keep == s_wifi_scan || keep == s_wifi_forget || keep == s_web_btn ||
-                 keep == s_wifi_tz || (keep && keep == s_dl_btn);
-    if (fixed) lv_obj_remove_state(keep, LV_STATE_FOCUSED);
+                 keep == s_wifi_tz || keep == s_wifi_mode || (keep && keep == s_dl_btn);
+    if (fixed) lv_obj_remove_state(keep, LV_STATE_FOCUSED);     /* also Scan / Forget when they leave the list */
+    if (wifi_locked() && (keep == s_wifi_scan || keep == s_wifi_forget)) fixed = false;
     focus_clear_list();
     focus_add(s_wifi_back);
-    focus_add(s_wifi_scan);
-    focus_add(s_wifi_forget);
+    focus_add(s_wifi_mode);
+    if (!wifi_locked()) { focus_add(s_wifi_scan); focus_add(s_wifi_forget); }
     if (s_dl_btn) focus_add(s_dl_btn);
     focus_add(s_web_btn);
     focus_add(s_wifi_tz);
-    for (uint32_t i = 0; i < lv_obj_get_child_count(s_wifi_list); i++)
-        focus_add(lv_obj_get_child(s_wifi_list, i));
+    if (!wifi_locked()) {
+        for (uint32_t i = 0; i < lv_obj_get_child_count(s_wifi_list); i++)
+            focus_add(lv_obj_get_child(s_wifi_list, i));
+    }
     s_focused = NULL;
-    focus_set(fixed && lv_screen_active() == s_wifi_scr ? keep : s_wifi_scan);
+    focus_set(fixed && lv_screen_active() == s_wifi_scr ? keep : wifi_locked() ? s_wifi_mode : s_wifi_scan);
 }
 
 static void on_wifi_scan(lv_event_t *ev)
 {
+    if (wifi_locked()) return;
     s_wifi_scanning = true;
+    if (s_focused && lv_obj_get_parent(s_focused) == s_wifi_list) focus_set(s_wifi_scan);
     lv_obj_clean(s_wifi_list);
+    wifi_focus();
     lx_net_scan();
+}
+
+static void wifi_mode_refresh(void)
+{
+    bool enabled = !lx_net_espnow_only(), pending = lx_net_mode_pending();
+    lv_label_set_text(lv_obj_get_child(s_wifi_mode, 0), enabled ? "Wi-Fi: on" : "Wi-Fi: off");
+    /* Keep the same status colour while the button has keyboard/touch focus. */
+    lv_color_t color = enabled ? lv_color_hex(0x1E8E4E) : C_RED;
+    lv_obj_set_style_bg_color(s_wifi_mode, color, 0);
+    lv_obj_set_style_bg_color(s_wifi_mode, color, LV_STATE_FOCUSED);
+    lv_obj_set_style_bg_color(s_wifi_mode, color, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(s_wifi_mode, color, LV_STATE_FOCUSED | LV_STATE_PRESSED);
+    lv_label_set_text(s_wifi_mode_note, pending ? "Changing Wi-Fi setting..." :
+                     enabled ? "Wi-Fi scans and joins enabled." : "Wi-Fi scans and joins disabled.");
+    if (pending) s_wifi_mode_waiting = true;
+    if (pending) lv_obj_add_state(s_wifi_mode, LV_STATE_DISABLED);
+    else lv_obj_remove_state(s_wifi_mode, LV_STATE_DISABLED);
+    if (wifi_locked()) {
+        lv_obj_add_state(s_wifi_scan, LV_STATE_DISABLED);
+        lv_obj_add_state(s_wifi_forget, LV_STATE_DISABLED);
+    } else {
+        lv_obj_remove_state(s_wifi_scan, LV_STATE_DISABLED);
+        lv_obj_remove_state(s_wifi_forget, LV_STATE_DISABLED);
+    }
 }
 
 static void web_refresh(void);
 
+static void on_wifi_mode(lv_event_t *ev)
+{
+    if (lx_net_mode_pending()) return;
+    if (lx_web_running() || store_installing()) {
+        lv_label_set_text(s_wifi_mode_note, "Finish file transfers first.");
+        return;
+    }
+    if (lx_net_set_espnow_only(!lx_net_espnow_only()) != ESP_OK) {
+        lv_label_set_text(s_wifi_mode_note, "Radio busy; try again.");
+        return;
+    }
+    s_wifi_mode_waiting = true;
+    s_wifi_scanning = false;
+    wifi_list_clean();
+    lv_list_add_text(s_wifi_list, "Changing Wi-Fi setting...");
+    wifi_mode_refresh();
+    wifi_focus();
+}
+
 static void on_wifi_open(lv_event_t *ev)
 {
     lv_screen_load(s_wifi_scr);
-    wifi_focus();
+    wifi_mode_refresh();
     web_refresh();
-    on_wifi_scan(NULL);
+    if (s_wifi_mode_waiting && !lx_net_mode_pending()) {
+        s_wifi_mode_waiting = false;
+        if (lx_net_mode_error() != ESP_OK) lv_label_set_text(s_wifi_mode_note, "Could not change mode; retry.");
+    }
+    if (!wifi_locked()) { wifi_focus(); on_wifi_scan(NULL); }
+    else {
+        wifi_list_clean();
+        lv_list_add_text(s_wifi_list, lx_net_mode_pending() ? "Changing Wi-Fi setting..." :
+                         "Wi-Fi off. ESP-NOW apps can still use the radio.");
+        wifi_focus();
+    }
 }
 
 static void on_wifi_back(lv_event_t *ev) { show_settings(); }
@@ -1241,6 +1335,7 @@ static void on_wifi_tz(lv_event_t *ev)
 
 static void on_wifi_pick(lv_event_t *ev)
 {
+    if (wifi_locked()) return;
     s_wifi_sel = (int)(intptr_t)lv_event_get_user_data(ev);
     if (!s_wifi_aps[s_wifi_sel].secure) {
         lx_net_connect(s_wifi_aps[s_wifi_sel].ssid, "");
@@ -1260,6 +1355,12 @@ static void on_wifi_pick(lv_event_t *ev)
 static void pw_close(void)
 {
     lv_textarea_set_text(s_pw_text, "");
+    if (s_pw_mode == PW_CB) {               /* cancelled (pw_accept calls the callback itself) */
+        void (*cb)(const char *) = s_pw_cb;
+        s_pw_cb = NULL;
+        if (cb) cb(NULL);
+        return;
+    }
     if (s_pw_mode == PW_WIFI) {
         lv_screen_load(s_wifi_scr);
         wifi_focus();
@@ -1274,6 +1375,13 @@ static void pw_accept(void)
 {
     char text[64];
     snprintf(text, sizeof(text), "%s", lv_textarea_get_text(s_pw_text));
+    if (s_pw_mode == PW_CB) {
+        void (*cb)(const char *) = s_pw_cb;
+        s_pw_cb = NULL;
+        lv_textarea_set_text(s_pw_text, "");
+        if (cb) cb(text);
+        return;
+    }
     if (s_pw_mode == PW_WIFI) lx_net_connect(s_wifi_aps[s_wifi_sel].ssid, text);
     pw_close();
     if (s_pw_mode != PW_WIFI) folder_name_done(text);
@@ -1333,9 +1441,13 @@ static void build_wifi_screens(void)
     lv_obj_set_style_outline_width(s_wifi_tz, 3, LV_STATE_FOCUSED);
     lv_obj_set_style_outline_color(s_wifi_tz, C_ACCENT, LV_STATE_FOCUSED);
     lv_obj_add_event_cb(s_wifi_tz, on_wifi_tz, LV_EVENT_VALUE_CHANGED, NULL);
+    s_wifi_mode = wifi_button(s_wifi_scr, 24, 154, 264, "Wi-Fi: on", on_wifi_mode);
+    s_wifi_mode_note = label(s_wifi_scr, &lv_font_montserrat_16, C_DIM, "");
+    lv_obj_set_pos(s_wifi_mode_note, 304, 168);
+    wifi_mode_refresh();
     s_wifi_list = lv_list_create(s_wifi_scr);
-    lv_obj_set_pos(s_wifi_list, 24, 160);
-    lv_obj_set_size(s_wifi_list, 752 + s_dx, 282 + s_dy);
+    lv_obj_set_pos(s_wifi_list, 24, 208);
+    lv_obj_set_size(s_wifi_list, 752 + s_dx, 234 + s_dy);
     s_wifi_chip = label(s_wifi_scr, &lv_font_montserrat_16, C_DIM, "");
     lv_obj_set_pos(s_wifi_chip, 24, 450 + s_dy);
     lv_obj_set_style_bg_color(s_wifi_list, C_PANEL, 0);
@@ -1466,9 +1578,19 @@ static void on_clk_open(lv_event_t *ev)
     clk_focus();
 }
 
+static void (*s_clk_cb)(bool saved);      /* opened by ui_clock_open: where it goes back to */
+
+static void clk_leave(bool saved)
+{
+    void (*cb)(bool) = s_clk_cb;
+    s_clk_cb = NULL;
+    if (cb) cb(saved);
+    else show_home();
+}
+
 static void on_clk_close(lv_event_t *ev)
 {
-    show_home();
+    clk_leave(false);
 }
 
 static void on_clk_tz(lv_event_t *ev)
@@ -1512,7 +1634,7 @@ static void on_clk_save(lv_event_t *ev)
     esp_err_t err = rtc ? bsp_rtc_set(t) : ESP_OK;     /* no RTC: kept until power-off */
     ESP_LOGI(TAG, "clock set by hand, RTC %s", rtc ? esp_err_to_name(err) : "none");
     update_status(NULL);
-    if (err == ESP_OK) show_home();
+    if (err == ESP_OK) clk_leave(true);
     else lv_label_set_text(s_clk_note, "The clock is set, but the RTC did not take it.");
 }
 
@@ -1576,6 +1698,18 @@ static void wifi_tick(void)
     int64_t now = esp_timer_get_time();
     if (lv_screen_active() != s_wifi_scr || now - last < 300000) return;
     last = now;
+    if (s_wifi_mode_waiting && !lx_net_mode_pending()) {
+        s_wifi_mode_waiting = false;
+        wifi_mode_refresh();
+        wifi_list_clean();
+        if (lx_net_mode_error() != ESP_OK)
+            lv_label_set_text(s_wifi_mode_note, "Could not change mode; retry.");
+        if (lx_net_espnow_only())
+            lv_list_add_text(s_wifi_list, "Wi-Fi off. ESP-NOW apps can still use the radio.");
+        else lv_list_add_text(s_wifi_list, "Wi-Fi available. Tap Scan for networks.");
+        wifi_focus();
+        web_refresh();
+    }
     char buf[96];
     switch (lx_net_state()) {
     case LX_NET_CONNECTED:
@@ -1597,7 +1731,7 @@ static void wifi_tick(void)
     snprintf(buf, sizeof(buf), "Wi-Fi chip firmware %s (launcher: esp_hosted %s)",
              !c6[0] ? "-" : c6[0] == '?' ? "unknown" : c6, lx_c6_host_version());
     lv_label_set_text(s_wifi_chip, buf);
-    if (!s_wifi_scanning) return;
+    if (!s_wifi_scanning || wifi_locked()) return;
     int n = lx_net_scan_results(s_wifi_aps, LX_NET_MAX_APS);
     if (n < 0) return;
     s_wifi_scanning = false;
@@ -1780,7 +1914,7 @@ static lv_obj_t *s_update_btn;
 static void on_upd_check(lv_event_t *ev);
 static lv_obj_t *s_menu;
 static void menu_open(const char *title, const char *text, int items);
-static void menu_add(const char *text, int act);
+static lv_obj_t *menu_add(const char *text, int act);
 
 static void build_settings(void)
 {
@@ -1825,6 +1959,15 @@ static void build_settings(void)
     lv_obj_center(s_sd_btn_text);
     lv_obj_add_event_cb(s_sd_btn, on_sdmount_click, LV_EVENT_CLICKED, NULL);
     sd_btn_show();
+    if (usb_storage_supported()) {
+        s_usb_storage_btn = lv_button_create(s_settings);
+        lv_obj_set_size(s_usb_storage_btn, 164, 52);
+        lv_obj_set_pos(s_usb_storage_btn, 776 + s_dx - 170 - 10 - 190 - 10 - 164, 14);
+        lv_obj_set_style_bg_color(s_usb_storage_btn, C_BLUE, 0);
+        focus_style(s_usb_storage_btn, 8);
+        lv_obj_center(label(s_usb_storage_btn, &lv_font_montserrat_20, C_TEXT, LV_SYMBOL_USB " USB SD"));
+        lv_obj_add_event_cb(s_usb_storage_btn, on_usb_storage_click, LV_EVENT_CLICKED, NULL);
+    }
 
     s_vol_slider = settings_row(s_settings, 80, "Volume", LV_SYMBOL_VOLUME_MAX, 0, 100, s_volume, &s_vol_val);
     s_bri_slider = settings_row(s_settings, 150, "Brightness", LV_SYMBOL_IMAGE, 10, 100, s_brightness, &s_bri_val);
@@ -1928,10 +2071,30 @@ static void build_settings(void)
     lv_obj_set_style_outline_width(s_eject_btn, 3, LV_STATE_FOCUSED);
     lv_obj_set_style_outline_color(s_eject_btn, C_ACCENT, LV_STATE_FOCUSED);
     lv_obj_set_style_outline_pad(s_eject_btn, 3, LV_STATE_FOCUSED);
-    lv_obj_center(label(s_eject_btn, &lv_font_montserrat_16, C_TEXT, LV_SYMBOL_EJECT " Eject USB"));
+    lv_obj_center(label(s_eject_btn, &lv_font_montserrat_16, C_TEXT, LV_SYMBOL_EJECT " Eject USB media"));
     lv_obj_add_event_cb(s_eject_btn, on_eject_click, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN);
+    s_setup_btn = lv_button_create(info);
+    lv_obj_set_size(s_setup_btn, 150, 40);
+    lv_obj_align(s_setup_btn, LV_ALIGN_BOTTOM_RIGHT, -10, -8);
+    lv_obj_set_style_bg_color(s_setup_btn, C_BLUE, 0);
+    lv_obj_set_style_outline_width(s_setup_btn, 3, LV_STATE_FOCUSED);
+    lv_obj_set_style_outline_color(s_setup_btn, C_ACCENT, LV_STATE_FOCUSED);
+    lv_obj_set_style_outline_pad(s_setup_btn, 3, LV_STATE_FOCUSED);
+    lv_obj_center(label(s_setup_btn, &lv_font_montserrat_16, C_TEXT, LV_SYMBOL_SETTINGS " Run setup"));
+    lv_obj_add_event_cb(s_setup_btn, on_setup_click, LV_EVENT_CLICKED, NULL);
     apply_settings();
+}
+
+static void usb_floppy_capacity(uint64_t bytes, char *out, size_t cap)
+{
+    const char *known = bytes == 1474560ULL ? "1.44 MB" :
+                        bytes == 737280ULL ? "720 KB" :
+                        bytes == 1228800ULL ? "1.2 MB" :
+                        bytes == 2949120ULL ? "2.88 MB" : NULL;
+    if (known) snprintf(out, cap, "%s", known);
+    else if (bytes < 1000000ULL) snprintf(out, cap, "%.0f KB", bytes / 1000.0);
+    else snprintf(out, cap, "%.2f MB", bytes / 1e6);
 }
 
 static void refresh_info(void)
@@ -1968,17 +2131,35 @@ static void refresh_info(void)
     if (!buf[n]) snprintf(buf + n, sizeof(buf) - n, "no gamepad or keyboard");
     lx_usbdisk_info_t usb;
     lx_usbdisk_info(&usb);
+    char floppy_size[20];
+    usb_floppy_capacity(usb.device_bytes, floppy_size, sizeof(floppy_size));
     n = strlen(buf);
-    if (usb.mounted)
+    if (usb.media_type == LX_USBDISK_MEDIA_CDROM)
+        snprintf(buf + n, sizeof(buf) - n, "\nUSB media     CD-ROM, %.0f MB, read-only",
+                 usb.device_bytes / 1e6);
+    else if (usb.media_type == LX_USBDISK_MEDIA_DVDROM)
+        snprintf(buf + n, sizeof(buf) - n, "\nUSB media     DVD-ROM, %.1f GB, read-only",
+                 usb.device_bytes / 1e9);
+    else if (usb.media_type == LX_USBDISK_MEDIA_FLOPPY)
+        snprintf(buf + n, sizeof(buf) - n, "\nUSB media     Floppy, %s%s",
+                 floppy_size, usb.mounted ? "" : ", not mounted");
+    else if (usb.mounted)
         snprintf(buf + n, sizeof(buf) - n, "\nUSB drive     %s%s%.1f GB free of %.1f GB,  %s speed",
                  usb.label[0] ? usb.label : usb.product, usb.label[0] || usb.product[0] ? ",  " : "",
                  usb.free_bytes / 1e9, usb.total_bytes / 1e9, usb.high_speed ? "high" : "full");
     else if (usb.present)
-        snprintf(buf + n, sizeof(buf) - n, "\nUSB drive     %s: %s", usb.product[0] ? usb.product : "drive",
+        snprintf(buf + n, sizeof(buf) - n, "\nUSB disk      %s, %.1f GB: %s",
+                 usb.product[0] ? usb.product : "removable media", usb.device_bytes / 1e9,
                  usb.error ? usb.error : "mounting");
+    unsigned usb_count = lx_usbdisk_count();
+    if (usb_count > 1) {
+        n = strlen(buf);
+        snprintf(buf + n, sizeof(buf) - n, "\nUSB media     %u devices connected; browse in Files", usb_count);
+    }
     lv_label_set_text(s_info, buf);
-    if (usb.mounted == lv_obj_has_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN)) {
-        if (usb.mounted) lv_obj_remove_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN);
+    bool eject_hidden = usb_count == 0;
+    if (eject_hidden != lv_obj_has_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN)) {     /* only when it changes */
+        if (!eject_hidden) lv_obj_remove_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN);
         if (lv_screen_active() == s_settings && !upd_box_open() && !s_sd_box) settings_focus_list();   /* not under a dialog */
     }
@@ -1988,8 +2169,8 @@ static void on_eject_click(lv_event_t *ev)
 {
     esp_err_t e = lx_usbdisk_eject();
     refresh_info();
-    upd_message(LV_SYMBOL_EJECT "  USB drive",
-                e == ESP_OK ? "The USB drive can be removed now." : "The USB drive did not answer; it may still be busy.");
+    upd_message(LV_SYMBOL_EJECT "  USB media",
+                e == ESP_OK ? "USB media can be removed now." : "A USB drive did not answer; it may still be busy.");
 }
 
 /* ── SD card: unmount / mount, and Shut down (Settings, top right) ─────────
@@ -2143,6 +2324,37 @@ static void on_sdmount_click(lv_event_t *ev)
            "Wait for a card", on_sd_wait, "Back to launcher", on_sd_back);
 }
 
+static void on_usb_storage_go(lv_event_t *ev)
+{
+    if (s_sd_job != SDJ_NONE || store_installing() || !bsp_sdcard_mounted() ||
+        !lx_devlink_prepare_storage_restart()) {
+        sd_box(LV_SYMBOL_WARNING "  USB SD", "SD is busy or missing. Finish file transfers and try again.",
+               "OK", on_sd_box_ok, NULL, NULL);
+        return;
+    }
+    if (lx_web_running()) lx_web_stop();
+    lx_usbdisk_info_t usb;
+    lx_usbdisk_info(&usb);
+    if (usb.mounted && lx_usbdisk_eject() != ESP_OK) {
+        /* DevLink is frozen; restart normally rather than leave it unusable. */
+        esp_restart();
+    }
+    if (!sd_unmount_now()) {
+        ESP_LOGE(TAG, "USB SD: cannot unmount the card; restarting normally");
+        esp_restart();
+    }
+    usb_storage_request_restart();
+}
+
+static void on_usb_storage_click(lv_event_t *ev)
+{
+    if (s_sd_job != SDJ_NONE) return;
+    sd_box(LV_SYMBOL_USB "  USB SD",
+           "Restart in USB storage mode? Connect your PC to the usual DevLink USB port. "
+           "Finish any file transfers first. Eject the drive on the PC before returning.",
+           "Cancel", on_sd_box_ok, "Start", on_usb_storage_go);
+}
+
 /* Shut down: drives closed, then the board cuts its power (Tab5 on battery) or the user does */
 static lv_obj_t *s_off_scr;
 
@@ -2228,6 +2440,8 @@ static void settings_focus_list(void)
     if (s_bt_btn) focus_add(s_bt_btn);
     focus_add(s_update_btn);
     if (!lv_obj_has_flag(s_eject_btn, LV_OBJ_FLAG_HIDDEN)) focus_add(s_eject_btn);
+    focus_add(s_setup_btn);
+    if (s_usb_storage_btn) focus_add(s_usb_storage_btn);
     focus_add(s_sd_btn);
     focus_add(s_off_btn);
 }
@@ -2292,7 +2506,7 @@ static void menu_open(const char *title, const char *text, int items)
 
 static void on_menu_item(lv_event_t *ev);
 
-static void menu_add(const char *text, int act)
+static lv_obj_t *menu_add(const char *text, int act)
 {
     lv_obj_t *b = lv_button_create(lv_msgbox_get_content(s_menu));
     lv_obj_set_size(b, lv_pct(100), 44);
@@ -2303,11 +2517,13 @@ static void menu_add(const char *text, int act)
     lv_obj_add_event_cb(b, on_menu_item, LV_EVENT_CLICKED, (void *)(intptr_t)act);
     focus_add(b);
     if (s_nfocus == 1) focus_set(b);
+    return b;
 }
 
 /* The password can't be read back, so forgetting a network has to be asked */
 static void on_wifi_forget(lv_event_t *ev)
 {
+    if (wifi_locked()) return;
     char title[64];
     snprintf(title, sizeof(title), "Forget %s?", lx_net_ssid()[0] ? lx_net_ssid() : "this network");
     menu_open(title, "You will need its password to join again.", 2);
@@ -2609,10 +2825,13 @@ static void tile_menu(const app_entry_t *e)
     } else {
         char ver[32];
         snprintf(ver, sizeof(ver), "Version %s", e->version[0] ? e->version : "unknown");
-        menu_open(e->name, ver, 4);
+        char dir[160];
+        bool removable = store_app_dir(e->path, dir, sizeof(dir));
+        menu_open(e->name, ver, 4 + removable);
         menu_add(LV_SYMBOL_DOWNLOAD " Open in Store", ACT_STORE_OPEN);
         menu_add("Move to folder", ACT_PICK);
         if (s_folder[0]) menu_add("Move to main page", ACT_OUT);
+        if (removable) lv_obj_set_style_bg_color(menu_add(LV_SYMBOL_TRASH " Remove", ACT_REMOVE), C_RED, 0);
     }
     menu_add("Cancel", ACT_CLOSE);
 }
@@ -2631,6 +2850,27 @@ static void on_menu_item(lv_event_t *ev)
         menu_add("Delete", ACT_DELETE_YES);
         break;
     case ACT_DELETE_YES: folder_delete(s_target_name); break;
+    case ACT_REMOVE: {                          /* asked first: Cancel is focused */
+        char dir[160], title[64], text[280];
+        if (!store_app_dir(s_target, dir, sizeof(dir))) break;
+        snprintf(title, sizeof(title), "Remove %s?", s_target_name);
+        snprintf(text, sizeof(text), "This deletes %s and everything in it.\n"
+                 "ROMs and saves kept elsewhere on the card stay.", dir);
+        menu_open(title, text, 2);
+        menu_add("Cancel", ACT_CLOSE);
+        lv_obj_set_style_bg_color(menu_add(LV_SYMBOL_TRASH " Remove", ACT_REMOVE_YES), C_RED, 0);
+        break;
+    }
+    case ACT_REMOVE_YES: {
+        int r = store_remove_app(s_target);
+        if (r >= 0) {
+            store_take_changed();               /* scanned here */
+            refresh_home();
+        }
+        if (r < 0) folder_message("Cannot remove the app", "An app is being installed. Try again when it is done.");
+        else if (r == 0) folder_message("Some files are left", "Some of its files could not be removed. Use the Files app to see what is left.");
+        break;
+    }
     case ACT_PICK: {
         int n = 2;
         for (int i = 0; i < s_napps; i++) n += s_apps[i].is_folder;
@@ -2688,6 +2928,7 @@ static void update_status(lv_timer_t *t)
     if (lx_usbdisk_generation() != usb_gen) {
         usb_gen = lx_usbdisk_generation();
         tick = 0;
+        if (lv_screen_active() == s_home) refresh_home();
     }
     if (tick++ % 10 == 0) {
         uint64_t total = 0, free_b = 0;
@@ -2705,11 +2946,23 @@ static void update_status(lv_timer_t *t)
         lv_color_t col = C_DIM;
         lx_usbdisk_info_t usb;                                 /* a USB drive: its line instead */
         lx_usbdisk_info(&usb);
-        if (usb.mounted) {
+        char floppy_size[20];
+        usb_floppy_capacity(usb.device_bytes, floppy_size, sizeof(floppy_size));
+        if (usb.media_type == LX_USBDISK_MEDIA_CDROM) {
+            snprintf(buf, sizeof(buf), LV_SYMBOL_USB " CD-ROM %.0f MB", usb.device_bytes / 1e6);
+            col = C_ORANGE;
+        } else if (usb.media_type == LX_USBDISK_MEDIA_DVDROM) {
+            snprintf(buf, sizeof(buf), LV_SYMBOL_USB " DVD-ROM %.1f GB", usb.device_bytes / 1e9);
+            col = C_ORANGE;
+        } else if (usb.media_type == LX_USBDISK_MEDIA_FLOPPY) {
+            snprintf(buf, sizeof(buf), LV_SYMBOL_USB " Floppy %s", floppy_size);
+            col = C_ORANGE;
+        } else if (usb.mounted) {
             snprintf(buf, sizeof(buf), LV_SYMBOL_USB " %.1f GB free", usb.free_bytes / 1e9);
             col = C_GREEN;
         } else if (usb.present && usb.error) {
-            snprintf(buf, sizeof(buf), LV_SYMBOL_USB " %s", usb.error);
+            snprintf(buf, sizeof(buf), LV_SYMBOL_USB " %.1f GB: %s",
+                     usb.device_bytes / 1e9, usb.error);
             col = C_ORANGE;
         }
         lv_label_set_text(s_sd_apps, buf);
@@ -3021,7 +3274,7 @@ static void upd_bg_tick(void)
         return;
     }
     if (!up_since) up_since = now;
-    if (now - up_since < 5000000 || now < next || s_upd_online || s_upd_box || s_c6_updating ||
+    if (now - up_since < 5000000 || now < next || s_upd_online || s_upd_box || s_c6_updating || setup_active() ||
         lx_update_online_state() != LX_ONLINE_IDLE || lx_appstore_state() != LX_APPSTORE_IDLE) return;
     next = now + 12LL * 3600 * 1000000;
     s_bg_check = true;
@@ -3139,6 +3392,42 @@ lv_obj_t *ui_focus_get(void)    { return s_focused; }
 void ui_focus_style(lv_obj_t *o, int radius)                    { focus_style(o, radius); }
 void ui_message(const char *title, const char *text)            { upd_message(title, text); }
 bool home_show_dev(void)        { return s_show_dev; }
+int home_app_count(void)        { return s_ninstalled; }
+
+void ui_ask_text(const char *title, bool password, int max, void (*done)(const char *text))
+{
+    s_pw_mode = PW_CB;
+    s_pw_cb = done;
+    lv_label_set_text(s_pw_title, title);
+    lv_textarea_set_password_mode(s_pw_text, password);
+    lv_textarea_set_max_length(s_pw_text, max > 63 ? 63 : max);
+    lv_textarea_set_text(s_pw_text, "");
+    ui_focus_drop();
+    lv_screen_load(s_pw_scr);
+    focus_clear_list();
+}
+
+bool ui_clock_open(void (*closed)(bool saved))
+{
+    if (!s_clk_scr) return false;
+    on_clk_open(NULL);
+    s_clk_cb = closed;
+    return true;
+}
+
+void home_update_online(void)
+{
+    s_upd_online = true;
+    upd_box("Downloading...", false);
+    lx_update_online_download();
+}
+
+bool home_after_error(void)
+{
+    esp_reset_reason_t why = esp_reset_reason();
+    return s_crash_box || why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT ||
+           why == ESP_RST_WDT;
+}
 
 void ui_focus_drop(void)
 {
@@ -3178,6 +3467,17 @@ lv_obj_t *ui_screen(void)
 
 void home_launch(const char *path)
 {
+    if (s_launch_image) heap_caps_free(s_launch_image);
+    s_launch_image = NULL;
+    s_launch_image_len = 0;
+    snprintf(s_launch, sizeof(s_launch), "%s", path);
+}
+
+void home_launch_memory(const char *path, void *image, size_t image_len)
+{
+    if (s_launch_image) heap_caps_free(s_launch_image);
+    s_launch_image = image;
+    s_launch_image_len = image_len;
     snprintf(s_launch, sizeof(s_launch), "%s", path);
 }
 
@@ -3329,6 +3629,7 @@ static lv_obj_t *screen_keyboard(void)
     lv_obj_t *kb = NULL;
     if (lv_screen_active() == s_pw_scr) kb = s_pw_kb;
     else if (s_find_scr && lv_screen_active() == s_find_scr) kb = s_find_kb;
+    else if ((kb = store_keyboard())) return kb;
     if (!kb || lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN)) return NULL;   /* a real keyboard types instead */
     return kb;
 }
@@ -3422,6 +3723,7 @@ static void poll_keys(void)
                 else if (ev.text >= 32 && ev.text < 127) lv_textarea_add_char(s_find_text, ev.text);   /* at the caret */
                 continue;
             }
+            if (store_key(ev.code, ev.text)) continue;     /* the Store's search */
             if (lv_screen_active() == s_home && !s_menu && !s_crash_box && isalnum(ev.text) &&
                 lv_obj_get_child_count(lv_layer_top()) == 0) {
                 char first[2] = { (char)ev.text, 0 };      /* a letter on the home screen starts a search */
@@ -3445,7 +3747,9 @@ static void poll_keys(void)
             if (ok || back) lv_obj_send_event(s_crash_ok, LV_EVENT_CLICKED, NULL);
             continue;
         }
-        if (dx < 0 && s_clk_scr && s_focused == s_clk_box[CF_DAY]) {
+        if (setup_key(dx, dy, ok, back)) {
+            /* a setup screen took it */
+        } else if (dx < 0 && s_clk_scr && s_focused == s_clk_box[CF_DAY]) {
             focus_set(s_clk_tz);                    /* up / down belong to the field: left of Day = zone */
         } else if (dy && s_clk_scr && clk_field_of(s_focused) >= 0) {
             clk_step(clk_field_of(s_focused), -dy);
@@ -3465,7 +3769,7 @@ static void poll_keys(void)
             save_settings();
         } else if (dx || dy) {
             focus_move(dx, dy);
-        } else if (ok && lv_screen_active() == s_pw_scr && s_pw_mode != PW_WIFI) {
+        } else if (ok && lv_screen_active() == s_pw_scr && s_pw_mode != PW_WIFI && s_pw_mode != PW_CB) {
             pw_accept();
         } else if (ok && s_focused && lv_obj_check_type(s_focused, &lv_switch_class)) {
             /* a sent CLICKED doesn't toggle an LVGL switch (only a real press does) */
@@ -3485,7 +3789,7 @@ static void poll_keys(void)
         } else if (back && lv_screen_active() == s_settings) {
             show_home();
         } else if (back && s_clk_scr && lv_screen_active() == s_clk_scr) {
-            show_home();
+            clk_leave(false);
         } else if (back && lv_screen_active() == s_wifi_scr) {
             show_settings();
         } else if (back && store_back()) {
@@ -3875,6 +4179,7 @@ static void home_task(void *arg)
             }
         }
         store_tick();
+        setup_tick();
         if (store_updates() != s_badge_shown) badge_update();
         if (files_changed() != s_web_seen && lv_screen_active() == s_home &&
             lv_obj_get_child_count(lv_layer_top()) == 0) {            /* not under a menu or message */
@@ -3894,7 +4199,22 @@ static void home_task(void *arg)
             char path[160];
             snprintf(path, sizeof(path), "%s", s_launch);
             s_launch[0] = 0;
-            launch(path);
+            if (s_launch_image) {
+                void *image = s_launch_image;
+                size_t image_len = s_launch_image_len;
+                s_launch_image = NULL;
+                s_launch_image_len = 0;
+                char err[160];
+                ESP_LOGI(TAG, "starting %s from verified PSRAM download", path);
+                if (lx_app_launch_memory(path, image, image_len, 0, NULL, err, sizeof(err)) != ESP_OK) {
+                    lv_obj_t *mb = lv_msgbox_create(NULL);
+                    lv_msgbox_add_title(mb, "Cannot start the app");
+                    lv_msgbox_add_text(mb, err);
+                    lv_msgbox_add_close_button(mb);
+                }
+            } else {
+                launch(path);
+            }
             continue;
         }
         vTaskDelay(pdMS_TO_TICKS(wait < 5 ? 5 : wait > 20 ? 20 : wait));
@@ -3920,7 +4240,7 @@ esp_err_t home_start(void)
     int w, h_px;
     lx_comp_display_size(&w, &h_px);
     size_t bytes = (size_t)w * h_px * 2;
-    s_frame = heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM);
+    s_frame = heap_caps_aligned_alloc(LX_CACHE_LINE, bytes, MALLOC_CAP_SPIRAM);
     if (!s_frame) return ESP_ERR_NO_MEM;
 
     lv_init();
@@ -3947,6 +4267,8 @@ esp_err_t home_start(void)
     update_status(NULL);
     show_crash_notice();
     autostart_begin();
+    setup_init();
+    if (!s_auto_state && setup_wanted()) setup_open(0);
 
     xTaskCreatePinnedToCore(home_task, "home", 8192, NULL, 4, NULL, 0);
     ESP_LOGI(TAG, "home screen up, %d apps", s_ninstalled);

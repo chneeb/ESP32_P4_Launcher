@@ -102,6 +102,27 @@ PAPP_FAST static uint32_t k_read(const uint32_t *p, size_t words)
     return a + b + c + d;
 }
 
+/* Pure PSRAM read bandwidth: one word per 128-byte L2 cache line (launchers >= 0.47 run the L2 with
+ * 128-byte lines, PAPP_CACHE_LINE; older ones with 64, where this would skip every other line). The
+ * L2 still fills each line whole from PSRAM, while the CPU and its L1 touch only one 64-byte half.
+ * Eight lines per round with independent sums so their misses overlap. */
+#define LINE_WORDS (PAPP_CACHE_LINE / 4)
+PAPP_FAST static uint32_t k_read_lines(const uint32_t *p, size_t words)
+{
+    uint32_t a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0;
+    for (size_t i = 0; i < words; i += 8 * LINE_WORDS) {
+        a += p[i];
+        b += p[i + LINE_WORDS];
+        c += p[i + 2 * LINE_WORDS];
+        d += p[i + 3 * LINE_WORDS];
+        e += p[i + 4 * LINE_WORDS];
+        f += p[i + 5 * LINE_WORDS];
+        g += p[i + 6 * LINE_WORDS];
+        h += p[i + 7 * LINE_WORDS];
+    }
+    return a + b + c + d + e + f + g + h;
+}
+
 PAPP_FAST static void k_write(uint32_t *p, size_t words, uint32_t v)
 {
     for (size_t i = 0; i < words; i += 8) {
@@ -119,14 +140,16 @@ PAPP_FAST static uint32_t k_chase(const uint32_t *p, uint32_t start, int hops)
 
 static volatile uint32_t g_sink;
 
-/* best MB/s of 3 passes; op 0 read, 1 write, 2 memcpy (src = buf, dst = buf2) */
+/* best MB/s of 3 passes; op 0 read (one word per cache line), 1 write, 2 memcpy (src = buf, dst = buf2),
+ * 3 read of every word */
 static double pass_mbs(int op, uint32_t *buf, uint32_t *buf2, size_t bytes, int reps)
 {
     double best = 0;
     for (int r = 0; r < 3; r++) {
         int64_t t0 = papp_time_us();
         for (int k = 0; k < reps; k++) {
-            if (op == 0) g_sink += k_read(buf, bytes / 4);
+            if (op == 0) g_sink += k_read_lines(buf, bytes / 4);
+            else if (op == 3) g_sink += k_read(buf, bytes / 4);
             else if (op == 1) k_write(buf, bytes / 4, (uint32_t)k);
             else memcpy(buf2, buf, bytes);
         }
@@ -145,7 +168,8 @@ static int par_worker(void *arg)
     par_t *w = arg;
     papp_sem_take(w->go, PAPP_WAIT_FOREVER);
     for (int k = 0; k < w->reps; k++) {
-        if (w->op == 0) g_sink += k_read(w->buf, w->bytes / 4);
+        if (w->op == 0) g_sink += k_read_lines(w->buf, w->bytes / 4);
+        else if (w->op == 3) g_sink += k_read(w->buf, w->bytes / 4);
         else k_write(w->buf, w->bytes / 4, (uint32_t)k);
     }
     return 0;
@@ -180,6 +204,79 @@ static double par_mbs(int op, uint32_t *buf, size_t bytes, int reps)
     return best;
 }
 
+/* ── L2 cache preload / autoload (test only: the app drives the cache's registers directly; same
+ * addresses on v1.x and v3.x chips, IDF soc/esp32p4/register/hw_ver1 and hw_ver3, soc/cache_reg.h). The L2 is 128 KB
+ * here; a manual preload takes at most 64 KB - 1, so 32 KB blocks. */
+#define CACHE_REG(off)        (*(volatile uint32_t *)(0x3FF10000u + (off)))
+#define L2_PRELOAD_CTRL       CACHE_REG(0x2a8)      /* bit 0 start (cleared when done), bit 1 done */
+#define L2_PRELOAD_ADDR       CACHE_REG(0x2ac)
+#define L2_PRELOAD_SIZE       CACHE_REG(0x2b0)      /* 16 bits */
+#define L2_AUTOLOAD_CTRL      CACHE_REG(0x2b4)      /* bit 0 on, bits 3-4 trigger, bit 8 section 0 */
+#define L2_AUTOLOAD_SCT0_ADDR CACHE_REG(0x2b8)
+#define L2_AUTOLOAD_SCT0_SIZE CACHE_REG(0x2bc)
+#define PRELOAD_BLOCK         (32u << 10)
+
+PAPP_FAST static void l2_preload(const void *p, uint32_t bytes)
+{
+    L2_PRELOAD_ADDR = (uint32_t)(uintptr_t)p;
+    L2_PRELOAD_SIZE = bytes;
+    L2_PRELOAD_CTRL = 1;                            /* ascending, group 0 */
+}
+
+PAPP_FAST static int l2_preload_wait(void)
+{
+    int spins = 0;
+    while ((L2_PRELOAD_CTRL & 1) && spins < 10000000) spins++;
+    return spins < 10000000;
+}
+
+/* mode 0: preload only (PSRAM -> L2, the CPU reads nothing); 1: read block k (a word per line)
+ * while block k+1 preloads; best MB/s of 3 */
+static double preload_mbs(int mode, uint32_t *buf, size_t bytes)
+{
+    double best = 0;
+    for (int r = 0; r < 3; r++) {
+        int64_t t0 = papp_time_us();
+        uint8_t *b = (uint8_t *)buf;
+        if (mode == 0) {
+            for (size_t o = 0; o < bytes; o += PRELOAD_BLOCK) {
+                l2_preload(b + o, PRELOAD_BLOCK);
+                if (!l2_preload_wait()) { papp_log("FAIL: L2 preload never finished"); g_fail = 1; return 0; }
+            }
+        } else {
+            l2_preload(b, PRELOAD_BLOCK);
+            l2_preload_wait();
+            for (size_t o = 0; o < bytes; o += PRELOAD_BLOCK) {
+                if (o + PRELOAD_BLOCK < bytes) l2_preload(b + o + PRELOAD_BLOCK, PRELOAD_BLOCK);
+                g_sink += k_read_lines((const uint32_t *)(b + o), PRELOAD_BLOCK / 4);
+                if (!l2_preload_wait()) { papp_log("FAIL: L2 preload never finished"); g_fail = 1; return 0; }
+            }
+        }
+        int64_t dt = papp_time_us() - t0;
+        double mbs = (double)bytes / (double)dt;
+        if (mbs > best) best = mbs;
+    }
+    return best;
+}
+
+/* The L2's own autoload over the buffer (miss trigger) during a read of a word per line; the
+ * registers are put back as they were */
+static double autoload_mbs(uint32_t *buf, size_t bytes)
+{
+    uint32_t ctrl = L2_AUTOLOAD_CTRL, a = L2_AUTOLOAD_SCT0_ADDR, n = L2_AUTOLOAD_SCT0_SIZE;
+    L2_AUTOLOAD_CTRL = ctrl & ~1u;
+    L2_AUTOLOAD_SCT0_ADDR = (uint32_t)(uintptr_t)buf;
+    L2_AUTOLOAD_SCT0_SIZE = (uint32_t)bytes;
+    L2_AUTOLOAD_CTRL = (1u << 8) | 1u;              /* section 0, miss trigger, ascending */
+    double mbs = pass_mbs(0, buf, NULL, bytes, 2);
+    L2_AUTOLOAD_CTRL = ctrl & ~1u;
+    L2_AUTOLOAD_SCT0_ADDR = a;
+    L2_AUTOLOAD_SCT0_SIZE = n;
+    L2_AUTOLOAD_CTRL = ctrl;
+    papp_log("L2 autoload register was 0x%08x", (unsigned)ctrl);
+    return mbs;
+}
+
 /* ns per dependent load, random cycle over `bytes` */
 static double chase_ns(uint32_t *buf, size_t bytes)
 {
@@ -211,27 +308,51 @@ static void bench_mem(void)
     uint32_t *ps2 = papp_alloc(PS_BYTES / 2, PAPP_MEM_LARGE, 64);
     uint32_t *in = papp_alloc(IN_BYTES, PAPP_MEM_FAST, 64);
     uint32_t *in2 = papp_alloc(IN_BYTES, PAPP_MEM_FAST, 64);
-    if (!ps || !ps2 || !in || !in2) {
+    if (!in || !in2) {                          /* internal RAM short: the PSRAM tests only */
+        papp_log("no 2 x 64 KB of internal RAM: SRAM tests skipped");
+        if (in) papp_free(in);
+        if (in2) papp_free(in2);
+        in = in2 = NULL;
+    }
+    if (!ps || !ps2) {
         papp_log("FAIL: no memory for the buffers");
         g_fail = 1;
         return;
     }
     memset(ps, 1, PS_BYTES);
-    memset(in, 1, IN_BYTES);
+    if (in) memset(in, 1, IN_BYTES);
     result("psram_read",  pass_mbs(0, ps, NULL, PS_BYTES, 2), "MB/s");
+    result("psram_read_words", pass_mbs(3, ps, NULL, PS_BYTES, 2), "MB/s");
     result("psram_write", pass_mbs(1, ps, NULL, PS_BYTES, 2), "MB/s");
     result("psram_copy",  pass_mbs(2, ps, ps2, PS_BYTES / 2, 2), "MB/s");
     result("psram_read_2core",  par_mbs(0, ps, PS_BYTES, 2), "MB/s");
+    result("psram_read_words_2core", par_mbs(3, ps, PS_BYTES, 2), "MB/s");
+    result("psram_l2_preload", preload_mbs(0, ps, PS_BYTES), "MB/s");
+    result("psram_read_preload", preload_mbs(1, ps, PS_BYTES), "MB/s");
+    result("psram_read_autoload", autoload_mbs(ps, PS_BYTES), "MB/s");
     result("psram_write_2core", par_mbs(1, ps, PS_BYTES, 2), "MB/s");
     result("psram_latency", chase_ns(ps, PS_BYTES), "ns");
-    result("sram_read",  pass_mbs(0, in, NULL, IN_BYTES, 256), "MB/s");
+    /* MEM v4 (launcher 0.50): the autoload through the launcher. Over the buffer: read and latency
+     * there; over another buffer only: this one's latency must stay as without */
+    if (papp_mem_cache_autoload(0, ps, PS_BYTES) == PAPP_E_OK) {
+        result("psram_read_al_api", pass_mbs(0, ps, NULL, PS_BYTES, 2), "MB/s");
+        result("psram_latency_al", chase_ns(ps, PS_BYTES), "ns");
+        papp_mem_cache_autoload(0, ps2, PS_BYTES / 2);
+        result("psram_latency_al_other", chase_ns(ps, PS_BYTES), "ns");
+        papp_mem_cache_autoload(0, NULL, 0);
+    } else {
+        papp_log("no MEM v4 cache_autoload (launcher before 0.50)");
+    }
+    if (in) {
+    result("sram_read",  pass_mbs(3, in, NULL, IN_BYTES, 256), "MB/s");
     result("sram_write", pass_mbs(1, in, NULL, IN_BYTES, 256), "MB/s");
     result("sram_copy",  pass_mbs(2, in, in2, IN_BYTES, 256), "MB/s");
     result("sram_latency", chase_ns(in, IN_BYTES), "ns");
+    }
     papp_free(ps);
     papp_free(ps2);
-    papp_free(in);
-    papp_free(in2);
+    if (in) papp_free(in);
+    if (in2) papp_free(in2);
 }
 
 /* ── PPA ───────────────────────────────────────────────────────────────── */
@@ -277,7 +398,7 @@ static void bench_ppa(void)
 #define H3 240
 #define NBALL 9
 
-static void bench_3d(bool show, int frames)
+static void bench_3d(bool show, int frames, const char *al)
 {
     papp_surface_t *surf = NULL;
     uint16_t *fb = NULL;
@@ -313,6 +434,11 @@ static void bench_3d(bool show, int frames)
     e3d_object_init(&gem, gem_m);
     gem.flags = E3D_FLAT;
 
+    /* al: "all" = the L2 autoload over all of the PSRAM, "fb" = over the frame buffer(s) only */
+    bool al_fb = al && !strcmp(al, "fb");
+    if (al && !strcmp(al, "all") && papp_mem_cache_autoload(0, NULL, 1) != PAPP_E_OK) al = NULL;
+    if (al_fb && !show && papp_mem_cache_autoload(0, fb, W3 * H3 * 2) != PAPP_E_OK) al = NULL;
+    void *al_seen[2] = { NULL, NULL };
     int64_t t_render = 0, t_geom = 0, t_rast = 0, tris = 0;
     int64_t t0 = papp_time_us();
     for (int f = 0; f < frames && !papp_exit_requested(); f++) {
@@ -332,6 +458,11 @@ static void bench_3d(bool show, int frames)
 
         int stride = W3;
         uint16_t *px = show ? papp_disp_lock(surf, &stride) : fb;
+        if (al_fb && show && px != al_seen[0] && px != al_seen[1]) {   /* each of the 2 buffers, once */
+            int slot = al_seen[0] ? 1 : 0;
+            al_seen[slot] = px;
+            papp_mem_cache_autoload(slot, px, (size_t)stride * H3 * 2);
+        }
         int64_t r0 = papp_time_us();
         e3d_begin(e, px, stride);
         e3d_draw(e, &floor_o);
@@ -347,9 +478,11 @@ static void bench_3d(bool show, int frames)
         if (show) papp_disp_present(surf);
     }
     double secs = (double)(papp_time_us() - t0) / 1e6;
+    for (int i = 0; i < 2; i++) papp_mem_cache_autoload(i, NULL, 0);
     const char *tag = show ? "3d_show" : "3d_off";
     char name[48];
-    const char *sx = PERF_3D_SUFFIX;
+    char sx[24];
+    snprintf(sx, sizeof(sx), "%s%s%s", PERF_3D_SUFFIX, al ? "_al" : "", al ? al : "");
     snprintf(name, sizeof(name), "%s%s_fps", tag, sx);         result(name, frames / secs, "fps");
     snprintf(name, sizeof(name), "%s%s_render_ms", tag, sx);   result(name, t_render / 1000.0 / frames, "ms");
     snprintf(name, sizeof(name), "%s%s_geom_ms", tag, sx);     result(name, t_geom / 1000.0 / frames, "ms");
@@ -374,7 +507,7 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "ppa")) bench_ppa();
 #ifdef PERF_E3D
     else if (!strcmp(what, "3d"))
-        bench_3d(argc > 2 && !strcmp(argv[2], "show"), argc > 3 ? atoi(argv[3]) : 600);
+        bench_3d(argc > 2 && !strcmp(argv[2], "show"), argc > 3 ? atoi(argv[3]) : 600, argc > 4 ? argv[4] : NULL);
 #endif
     else {
         papp_log("unknown test '%s'", what);

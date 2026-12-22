@@ -327,6 +327,9 @@ void CL_FinishTimeDemo (void)
 	int		frames;
 	float	time;
 	
+#ifdef QPROF
+	{ extern void qprof_stop(void); qprof_stop(); }
+#endif
 	cls.timedemo = false;
 	
 // the first frame didn't count
@@ -362,6 +365,9 @@ void CL_TimeDemo_f (void)
 	
 	cls.timedemo = true;
 	cls.td_startframe = host_framecount;
+#ifdef QPROF
+	{ extern void qprof_start(void); qprof_start(); }
+#endif
 	cls.td_lastframe = -1;		// get a new message this frame
 }
 

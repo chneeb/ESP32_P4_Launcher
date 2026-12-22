@@ -57,8 +57,6 @@ struct papp_irq {
     papp_irq_event_t  q[];
 };
 
-__attribute__((weak)) uint64_t bsp_app_gpio_mask(void) { return 0; }
-
 static SemaphoreHandle_t s_lock;                 /* attach / detach / config (task side)       */
 static portMUX_TYPE      s_spin = portMUX_INITIALIZER_UNLOCKED;
 static struct papp_irq  *s_h[MAX_HANDLES];       /* the app's handles (validation)              */
@@ -498,7 +496,10 @@ static int timer_start_locked(struct papp_irq *h, uint32_t us, bool periodic)
 {
     if (h->running) { gptimer_stop(h->timer); h->running = false; }
     gptimer_set_raw_count(h->timer, 0);
-    gptimer_alarm_config_t a = { .alarm_count = us, .reload_count = 0, .flags.auto_reload_on_alarm = periodic };
+    /* Static (s_lock held), not on the stack: with CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM IDF refuses a config
+     * outside internal RAM (INVALID_ARG), and an app thread's stack is in PSRAM */
+    static gptimer_alarm_config_t a;
+    a = (gptimer_alarm_config_t){ .alarm_count = us, .reload_count = 0, .flags.auto_reload_on_alarm = periodic };
     if (gptimer_set_alarm_action(h->timer, &a) != ESP_OK) return PAPP_E_ARG;
     if (gptimer_start(h->timer) != ESP_OK) return PAPP_E_ARG;
     h->running = true;

@@ -612,5 +612,6 @@ esp_err_t lx_input_xinput_start(void)
     };
     esp_err_t e = usb_host_client_register(&cfg, &s_client);
     if (e != ESP_OK) return e;
-    return xTaskCreatePinnedToCore(client_task, "lx_xinput", 4096, NULL, 6, NULL, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    /* core 1, as the USB host task: the report callbacks run here, away from the app's main loop */
+    return xTaskCreatePinnedToCore(client_task, "lx_xinput", 4096, NULL, 6, NULL, 1) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }

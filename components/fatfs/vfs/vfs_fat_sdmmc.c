@@ -453,6 +453,31 @@ esp_err_t esp_vfs_fat_sdmmc_unmount(void)
     return err;
 }
 
+/* The USB-storage boot is intentionally the only caller: no VFS clients are
+ * running, and the next normal mount will be in a fresh boot. */
+esp_err_t lx_fat_sdcard_detach_for_usb(const char *base_path, sdmmc_card_t **out_card)
+{
+    if (!base_path || !out_card) return ESP_ERR_INVALID_ARG;
+    *out_card = NULL;
+    for (uint32_t i = 0; i < FF_VOLUMES; i++) {
+        vfs_fat_sd_ctx_t *ctx = s_ctx[i];
+        if (!ctx || strcmp(ctx->base_path, base_path)) continue;
+        char drv[3] = {(char)('0' + ctx->pdrv), ':', 0};
+        if (f_mount(NULL, drv, 0) != FR_OK) return ESP_FAIL;
+        esp_err_t err = esp_vfs_fat_unregister_path(base_path);
+        if (err != ESP_OK) return err;
+        /* The card stays registered with diskio_sdmmc: ff_sdmmc_card_read/_write (USB SD) go through
+         * its recovery (stuck transfer -> STOP, 4-bit -> 1-bit) like FatFS's own transfers. */
+        *out_card = ctx->card;
+        free(ctx->base_path);
+        free(ctx);
+        s_ctx[i] = NULL;
+        if (s_saved_ctx_id == i) s_saved_ctx_id = FF_VOLUMES;
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t esp_vfs_fat_sdcard_unmount(const char *base_path, sdmmc_card_t *card)
 {
     uint32_t id = FF_VOLUMES;

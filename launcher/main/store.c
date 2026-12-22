@@ -5,21 +5,29 @@
  * Front page: categories on the left, the apps of the chosen one on the right
  * (icon, name, one line, Get / Update / Installed). An app's page: description,
  * version, size, Install / Update / Reinstall, Open and Remove. Installed lists
- * the card's apps, also the ones the catalogue doesn't have (copied by hand).
+ * the card's apps, also the ones the catalogue doesn't have (copied by hand). Search (the pill at the top,
+ * or a letter typed on a USB keyboard): the list shows the apps of every category whose name has the text.
  *
  * An installed app is updated where it is; a new one goes to the catalogue's
- * folder. Installs run one at a time from a queue, in the background, and the
+ * folder on SD, or on USB when SD is not mounted. Installs run one at a time from a queue, in the background, and the
  * home screen starts no app meanwhile. The catalogue is read once when Wi-Fi
  * first connects (for the update count on the Store tile) and again when the
  * Store is opened after a while. Without a network the Store opens on Installed.
+ *
+ * Game data: the catalogue's free data packs (Doom / Quake shareware, Tyrian 2.1, gngeo's data), unpacked
+ * into a folder of the volume. The install queue takes apps and packs alike and is shared with the
+ * first-start setup (store_queue_*, store.h); a failed item is marked and the queue goes on.
  */
 #include "store.h"
 #include "home_ui.h"
+#include "bsp.h"
 #include "lx_app.h"
 #include "lx_appstore.h"
 #include "lx_input.h"
 #include "lx_net.h"
+#include "lx_usbdisk.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +35,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "ff.h"
@@ -36,21 +45,26 @@ static const char *TAG = "store";
 /* Paths are capped on purpose; a longer one is cut, not overflowed */
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 
-#define MAX_ITEMS    (LX_APPSTORE_MAX + 48)
+#define MAX_ITEMS    (LX_APPSTORE_MAX + LX_APPSTORE_DATA_MAX + 48)
+#define NKEYS        (LX_APPSTORE_MAX + LX_APPSTORE_DATA_MAX)
+#define DATA_KEY(d)  (LX_APPSTORE_MAX + (d))    /* queue key of data pack d; an app's is its catalogue index */
+#define MAX_FAILS    3                          /* failures in a row: the rest of the queue is dropped */
 
-enum { CAT_ALL, CAT_EMU, CAT_GAMES, CAT_TOOLS, CAT_PROD, CAT_EDU, CAT_COMMUNITY, CAT_INSTALLED, CAT_N };
+enum { CAT_ALL, CAT_EMU, CAT_GAMES, CAT_TOOLS, CAT_PROD, CAT_EDU, CAT_DATA, CAT_COMMUNITY, CAT_INSTALLED, CAT_N };
 #define CAT_LAST_KEY CAT_EDU        /* categories an app can name in the catalogue */
 static const char *const k_cat_name[CAT_N] = {
-    "All apps", "Emulators", "Games", "Tools", "Productivity", "Education", "Community", "Installed",
+    "All apps", "Emulators", "Games", "Tools", "Productivity", "Education", "Game data", "Community", "Installed",
 };
 static const char *const k_cat_symbol[CAT_N] = {
     LV_SYMBOL_LIST, LV_SYMBOL_VIDEO, LV_SYMBOL_PLAY, LV_SYMBOL_SETTINGS, LV_SYMBOL_EDIT, LV_SYMBOL_FILE,
-    LV_SYMBOL_SHUFFLE, LV_SYMBOL_SD_CARD,
+    LV_SYMBOL_DRIVE, LV_SYMBOL_SHUFFLE, LV_SYMBOL_SD_CARD,
 };
 static const char *const k_cat_key[CAT_N] = { "", "emulators", "games", "tools", "productivity", "education" };
 
 typedef struct {
-    int cat;                    /* catalogue index, -1 = only on the card */
+    int cat;                    /* catalogue index, -1 = only on the card (or a data pack) */
+    int data;                   /* data pack index, -1 = an app */
+    bool have;                  /* data pack: on the card or a USB drive */
     uint8_t category;           /* CAT_EMU .. CAT_LAST_KEY; CAT_ALL = none given */
     bool community;
     char id[32];
@@ -69,20 +83,30 @@ static int s_nitems, s_updates;
 static lx_appstore_app_t *s_cat;        /* LX_APPSTORE_MAX, in PSRAM */
 static int s_ncat;
 static bool s_cat_ok;                   /* the catalogue has been read */
-static bool s_fetching, s_changed;
-static int16_t s_queue[LX_APPSTORE_MAX];   /* catalogue indexes; int16_t: it is in internal RAM */
+static lx_appstore_data_t *s_dat;       /* LX_APPSTORE_DATA_MAX, in PSRAM: the data packs */
+static int s_ndat;
+static bool s_fetching, s_changed, s_streaming;
+static bool s_cat_early;               /* this fetch's catalogue taken before its icons */
+static bool s_fetch_failed;            /* the last catalogue read failed */
+static int16_t s_queue[NKEYS];          /* keys: catalogue index or DATA_KEY(); int16_t: it is in internal RAM */
 static int s_nqueue;
-static int s_doing = -1;                /* catalogue index being installed */
+static int s_doing = -1;                /* key being installed */
+static EXT_RAM_BSS_ATTR uint8_t s_result[NKEYS];   /* store_q_t of each key after it left the queue */
+static int s_fails;                     /* failures in a row */
+static char s_root_pref[16];            /* store_set_root(): volume for new installs, "" = SD first */
 static char s_status_text[128];
 
 /* Screens */
 static lv_obj_t *s_scr, *s_back, *s_all, *s_status, *s_rail[CAT_N], *s_list;
 static int s_tab = CAT_ALL;
+static lv_obj_t *s_find, *s_ftext, *s_fkb;   /* search: the pill, its field, the on-screen keyboard */
+static bool s_search;                   /* the list shows the search's matches, not a category */
+#define FIND_KB_H 210
 static char (*s_row_id)[32];            /* MAX_ITEMS: the app of each row in s_list */
 static lv_obj_t **s_row_state;          /* MAX_ITEMS: its Get / Update / Installed label */
 static int s_nrows;
 
-static lv_obj_t *s_dscr, *s_dback, *s_dbody, *s_dget, *s_dopen, *s_dremove, *s_dstate;
+static lv_obj_t *s_dscr, *s_dback, *s_dbody, *s_dget, *s_dopen, *s_dstream, *s_dremove, *s_dstate;
 static char s_detail_id[32];            /* the app on the app page */
 static lv_obj_t *s_confirm, *s_confirm_no, *s_confirm_yes;
 
@@ -122,6 +146,52 @@ static bool file_exists(const char *path)
     return stat(path, &st) == 0;
 }
 
+/* Mount point of USB drive slot i ("/usb", "/usb1"..) */
+static void usb_root(unsigned i, char *buf, size_t len)
+{
+    if (i == 0) snprintf(buf, len, "/usb");
+    else snprintf(buf, len, "/usb%u", i);
+}
+
+static bool volume_mounted(const char *vol)
+{
+    if (strcmp(vol, "/sd") == 0) return bsp_sdcard_mounted();
+    for (unsigned i = 0; i < LX_USBDISK_MAX_DEVICES; i++) {
+        char r[8];
+        usb_root(i, r, sizeof(r));
+        lx_usbdisk_info_t usb;
+        lx_usbdisk_info_at(i, &usb);
+        if (usb.mounted && strcmp(vol, r) == 0) return true;
+    }
+    return false;
+}
+
+static bool app_storage(const char **root)
+{
+    static char pref_apps[24];
+    if (s_root_pref[0] && volume_mounted(s_root_pref)) {
+        snprintf(pref_apps, sizeof(pref_apps), "%s/apps", s_root_pref);
+        if (root) *root = pref_apps;
+        return true;
+    }
+    if (bsp_sdcard_mounted()) {
+        if (root) *root = "/sd/apps";
+        return true;
+    }
+    static char usb_apps[16];
+    for (unsigned i = 0; i < LX_USBDISK_MAX_DEVICES; i++) {
+        lx_usbdisk_info_t usb;
+        lx_usbdisk_info_at(i, &usb);
+        if (!usb.mounted) continue;
+        if (i == 0) snprintf(usb_apps, sizeof(usb_apps), "/usb/apps");
+        else snprintf(usb_apps, sizeof(usb_apps), "/usb%u/apps", i);
+        if (root) *root = usb_apps;
+        return true;
+    }
+    if (root) *root = NULL;
+    return false;
+}
+
 /* The app in dir (one per directory); false if there is no .papp in it */
 static bool card_app(const char *dir)
 {
@@ -144,6 +214,7 @@ static bool card_app(const char *dir)
             it = &s_items[s_nitems++];
             memset(it, 0, sizeof(*it));
             it->cat = -1;
+            it->data = -1;
             if (ok) {
                 snprintf(it->id, sizeof(it->id), "%s", m.id);
                 snprintf(it->name, sizeof(it->name), "%s", m.name);
@@ -166,15 +237,15 @@ static bool card_app(const char *dir)
 }
 
 /* Apps are in /sd/apps/<dir> or /sd/apps/<folder>/<dir> */
-static void card_scan(void)
+static void card_scan(const char *root)
 {
-    DIR *d = opendir(APPS_DIR);
+    DIR *d = opendir(root);
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d))) {
         if (de->d_name[0] == '.' || de->d_type != DT_DIR) continue;
         char dir[128];
-        snprintf(dir, sizeof(dir), APPS_DIR "/%s", de->d_name);
+        snprintf(dir, sizeof(dir), "%s/%s", root, de->d_name);
         if (card_app(dir)) continue;
         DIR *sub = opendir(dir);                            /* a folder of apps */
         if (!sub) continue;
@@ -219,6 +290,7 @@ static void items_refresh(void)
         item_t *it = &s_items[s_nitems++];
         memset(it, 0, sizeof(*it));
         it->cat = i;
+        it->data = -1;
         it->community = a->community;
         it->category = category_of(a->category, a->id);
         snprintf(it->id, sizeof(it->id), "%s", a->id);
@@ -227,7 +299,38 @@ static void items_refresh(void)
         if (lx_appstore_icon_path(a, icon, sizeof(icon))[0] && file_exists(icon))
             snprintf(it->icon, sizeof(it->icon), "S:%s", icon);
     }
-    card_scan();
+    for (int d = 0; d < s_ndat && s_nitems < MAX_ITEMS; d++) {
+        item_t *it = &s_items[s_nitems++];
+        memset(it, 0, sizeof(*it));
+        it->cat = -1;
+        it->data = d;
+        it->category = CAT_DATA;
+        snprintf(it->id, sizeof(it->id), "%s", s_dat[d].id);
+        snprintf(it->name, sizeof(it->name), "%s", s_dat[d].name);
+        for (int i = 0; i < s_ncat; i++) {          /* the game's icon */
+            char icon[96];
+            if (strcmp(s_cat[i].id, s_dat[d].app) == 0 && lx_appstore_icon_path(&s_cat[i], icon, sizeof(icon))[0] &&
+                file_exists(icon)) snprintf(it->icon, sizeof(it->icon), "S:%s", icon);
+        }
+        it->have = bsp_sdcard_mounted() && lx_appstore_data_installed(&s_dat[d], "/sd");
+        for (unsigned u = 0; u < LX_USBDISK_MAX_DEVICES && !it->have; u++) {
+            lx_usbdisk_info_t usb;
+            lx_usbdisk_info_at(u, &usb);
+            char r[8];
+            usb_root(u, r, sizeof(r));
+            it->have = usb.mounted && lx_appstore_data_installed(&s_dat[d], r);
+        }
+    }
+    card_scan("/sd/apps");
+    for (unsigned i = 0; i < LX_USBDISK_MAX_DEVICES; i++) {
+        lx_usbdisk_info_t usb;
+        lx_usbdisk_info_at(i, &usb);
+        if (!usb.mounted) continue;
+        char root[16];
+        if (i == 0) snprintf(root, sizeof(root), "/usb/apps");
+        else snprintf(root, sizeof(root), "/usb%u/apps", i);
+        card_scan(root);
+    }
     qsort(s_items, s_nitems, sizeof(item_t), item_cmp);
     s_updates = 0;
     for (int i = 0; i < s_nitems; i++) s_updates += has_update(&s_items[i]);
@@ -235,11 +338,45 @@ static void items_refresh(void)
 
 /* ── Install queue ─────────────────────────────────────────────────────── */
 
-static bool queued(int cat)
+static void redraw(void);
+
+static bool queued(int key)
 {
     for (int q = 0; q < s_nqueue; q++)
-        if (s_queue[q] == cat) return true;
+        if (s_queue[q] == key) return true;
     return false;
+}
+
+static const lx_appstore_data_t *key_data(int key)
+{
+    int d = key - LX_APPSTORE_MAX;
+    return d >= 0 && d < s_ndat ? &s_dat[d] : NULL;
+}
+
+/* The name / id of what key installs */
+static const char *key_name(int key)
+{
+    const lx_appstore_data_t *d = key_data(key);
+    const lx_appstore_app_t *a = cat_app(key);
+    return d ? d->name : a ? a->name : "?";
+}
+
+static const char *key_id(int key)
+{
+    const lx_appstore_data_t *d = key_data(key);
+    const lx_appstore_app_t *a = cat_app(key);
+    return d ? d->id : a ? a->id : "";
+}
+
+static int item_key(const item_t *it)
+{
+    return it->data >= 0 ? DATA_KEY(it->data) : it->cat;
+}
+
+static void queue_drop_all(void)
+{
+    for (int q = 0; q < s_nqueue; q++) s_result[s_queue[q]] = STORE_Q_FAILED;
+    s_nqueue = 0;
 }
 
 static void install_next(void)
@@ -250,29 +387,68 @@ static void install_next(void)
     const lx_appstore_app_t *a = cat_app(i);
     const item_t *it = item_by_cat(i);
     char papp[160], icon[160], ficon[160] = "";
+    const char *root = NULL;
+    if (!app_storage(&root)) {
+        s_doing = -1;
+        s_result[i] = STORE_Q_FAILED;
+        queue_drop_all();
+        snprintf(s_status_text, sizeof(s_status_text), "Mount an SD card or USB drive to install apps.");
+        redraw();
+        return;
+    }
+    const lx_appstore_data_t *d = key_data(i);
+    if (d) {                                                /* a data pack: onto the apps' volume */
+        char vol[16];
+        snprintf(vol, sizeof(vol), "%.*s", (int)(strlen(root) - strlen("/apps")), root);
+        s_doing = i;
+        snprintf(s_status_text, sizeof(s_status_text), "Installing %s...", d->name);
+        lx_appstore_install_data(i - LX_APPSTORE_MAX, vol);
+        return;
+    }
+    if (!a) {                                               /* the catalogue changed under the queue */
+        s_result[i] = STORE_Q_FAILED;
+        install_next();
+        return;
+    }
     if (it && it->path[0]) {                                /* update in place */
         snprintf(papp, sizeof(papp), "%s", it->path);
         snprintf(icon, sizeof(icon), "%s", papp);
         char *slash = strrchr(icon, '/');
         snprintf(slash, sizeof(icon) - (slash - icon), "/icon.png");
     } else if (a->folder[0]) {
-        snprintf(papp, sizeof(papp), APPS_DIR "/%s/%s/%s", a->folder, a->dir, a->file);
-        snprintf(icon, sizeof(icon), APPS_DIR "/%s/%s/icon.png", a->folder, a->dir);
-        snprintf(ficon, sizeof(ficon), APPS_DIR "/%s/icon.png", a->folder);
+        snprintf(papp, sizeof(papp), "%s/%s/%s/%s", root, a->folder, a->dir, a->file);
+        snprintf(icon, sizeof(icon), "%s/%s/%s/icon.png", root, a->folder, a->dir);
+        snprintf(ficon, sizeof(ficon), "%s/%s/icon.png", root, a->folder);
     } else {
-        snprintf(papp, sizeof(papp), APPS_DIR "/%s/%s", a->dir, a->file);
-        snprintf(icon, sizeof(icon), APPS_DIR "/%s/icon.png", a->dir);
+        snprintf(papp, sizeof(papp), "%s/%s/%s", root, a->dir, a->file);
+        snprintf(icon, sizeof(icon), "%s/%s/icon.png", root, a->dir);
     }
     s_doing = i;
     snprintf(s_status_text, sizeof(s_status_text), "Installing %s...", a->name);
     lx_appstore_install(i, papp, icon, ficon[0] ? ficon : NULL);
 }
 
-static void install_add(int cat)
+static void install_add(int key)
 {
-    if (cat < 0 || cat == s_doing || queued(cat) || s_nqueue >= LX_APPSTORE_MAX) return;
-    s_queue[s_nqueue++] = cat;
-    install_next();
+    if (key < 0 || key >= NKEYS || key == s_doing || queued(key) || s_nqueue >= NKEYS) return;
+    if (!s_nqueue && s_doing < 0) s_fails = 0;
+    s_result[key] = STORE_Q_NONE;
+    s_queue[s_nqueue++] = key;
+    if (!s_fetching) install_next();    /* else when the fetch is done */
+}
+
+/* Copies the catalogue lx_appstore has read (DONE, or listed while the fetch runs) */
+static void cat_take(void)
+{
+    if (!s_cat) s_cat = heap_caps_calloc(LX_APPSTORE_MAX, sizeof(lx_appstore_app_t), MALLOC_CAP_SPIRAM);
+    if (!s_cat) abort();
+    s_ncat = lx_appstore_count();
+    for (int i = 0; i < s_ncat; i++) s_cat[i] = *lx_appstore_app(i);
+    if (!s_dat) s_dat = heap_caps_calloc(LX_APPSTORE_DATA_MAX, sizeof(*s_dat), MALLOC_CAP_SPIRAM);
+    if (!s_dat) abort();
+    s_ndat = lx_appstore_data_count();
+    for (int i = 0; i < s_ndat; i++) s_dat[i] = *lx_appstore_data(i);
+    s_cat_ok = true;
 }
 
 static void fetch(void)
@@ -289,13 +465,25 @@ static bool idle(void)
 
 /* ── Remove ────────────────────────────────────────────────────────────── */
 
-/* The directory of an installed app, only when it is /sd/apps/<dir> or
- * /sd/apps/<folder>/<dir>: never the apps directory or a folder itself */
+/* The directory of an installed app, only under /sd/apps or a mounted USB apps root. */
 static bool app_dir(const char *papp, char *dir, int len)
 {
-    const char *root = APPS_DIR "/";
+    const char *root = NULL;
+    if (!strncmp(papp, "/sd/apps/", 9)) {
+        root = "/sd/apps/";
+    } else if (!strncmp(papp, "/usb", 4)) {
+        const char *p = papp + 4;
+        unsigned slot = 0;
+        if (*p >= '1' && *p <= '3') slot = (unsigned)(*p++ - '0');
+        if (*p == '/' && !strncmp(p, "/apps/", 6)) {
+            static char usb_root[16];
+            if (slot == 0) snprintf(usb_root, sizeof(usb_root), "/usb/apps/");
+            else snprintf(usb_root, sizeof(usb_root), "/usb%u/apps/", slot);
+            root = usb_root;
+        }
+    }
+    if (!root || strstr(papp, "..")) return false;
     size_t rn = strlen(root);
-    if (strncmp(papp, root, rn) != 0 || strstr(papp, "..")) return false;
     snprintf(dir, len, "%s", papp);
     char *slash = strrchr(dir, '/');
     if (!slash || slash <= dir + rn) return false;
@@ -306,11 +494,11 @@ static bool app_dir(const char *papp, char *dir, int len)
     return true;
 }
 
-/* What the POSIX calls can't do, through FatFS: readdir ends at an entry it can't
- * name (hiding the rest), and a read-only directory can't be deleted. The card is
- * the only FAT volume: drive 0. */
+/* What POSIX calls can't do on SD: readdir may stop at entries it can't name,
+ * and read-only directories need their FAT attributes cleared first. */
 static bool ff_rm_dir(const char *path)
 {
+    if (strncmp(path, "/sd/", 4) != 0) return false;
     char fp[200], c[300];
     snprintf(fp, sizeof(fp), "0:%s", path + strlen("/sd"));
     FILINFO fi;
@@ -355,13 +543,15 @@ static bool rm_tree(const char *path, int depth)
         if (!child[0]) break;
         if (!rm_tree(child, depth + 1)) return false;
     }
-    return rmdir(path) == 0 || ff_rm_dir(path);
+    if (rmdir(path) == 0) return true;
+    return ff_rm_dir(path);
 }
 
 /* ── Front page ────────────────────────────────────────────────────────── */
 
 static bool in_tab(const item_t *it, int tab)
 {
+    if (it->data >= 0) return tab == CAT_DATA;
     switch (tab) {
     case CAT_ALL: return true;
     case CAT_COMMUNITY: return it->community;
@@ -373,12 +563,19 @@ static bool in_tab(const item_t *it, int tab)
 /* The state of an app as its row and page show it; true = an action (drawn as a button) */
 static bool item_state(const item_t *it, char *buf, int len)
 {
-    if (it->cat >= 0 && it->cat == s_doing) {
-        snprintf(buf, len, "%d%%", lx_appstore_state() == LX_APPSTORE_BUSY ? lx_appstore_percent() : 0);
+    int key = item_key(it);
+    if (key >= 0 && key == s_doing) {
+        snprintf(buf, len, s_streaming ? "Loading %d%%" : "%d%%",
+                 lx_appstore_state() == LX_APPSTORE_BUSY ? lx_appstore_percent() : 0);
         return false;
     }
-    if (it->cat >= 0 && queued(it->cat)) { snprintf(buf, len, "Waiting"); return false; }
-    if (!it->path[0]) { snprintf(buf, len, "Get"); return true; }
+    if (key >= 0 && queued(key)) { snprintf(buf, len, "Waiting"); return false; }
+    if (it->data >= 0) {
+        snprintf(buf, len, it->have ? "Installed" : "Get");
+        return !it->have;
+    }
+    /* Not installed: its page offers both, Install and Launch (from PSRAM, nothing written) */
+    if (!it->path[0]) { snprintf(buf, len, "Get/Launch"); return true; }
     if (has_update(it)) { snprintf(buf, len, "Update"); return true; }
     snprintf(buf, len, it->cat >= 0 || !s_cat_ok ? "Installed" : "On the card");
     return false;
@@ -399,9 +596,12 @@ static void on_row(lv_event_t *ev)
     detail_show();
 }
 
+static void search_end(void);
+
 static void on_tab(lv_event_t *ev)
 {
     s_tab = (int)(intptr_t)lv_event_get_user_data(ev);
+    if (s_search) search_end();         /* a category ends the search */
     ui_focus_set(s_rail[s_tab]);        /* a tap moves the focus too, or the old one keeps its frame */
     list_show();
 }
@@ -411,11 +611,12 @@ static void on_tab(lv_event_t *ev)
  * apps that want a FAST region and an internal stack could no longer start (#50). */
 static void leave(void)
 {
+    if (s_search) search_end();         /* the next visit starts on the categories */
     ui_focus_drop();                    /* the focus may be on a row */
     lv_obj_clean(s_list);
     s_nrows = 0;
     lv_obj_clean(s_dbody);
-    s_dget = s_dopen = s_dremove = s_dstate = NULL;
+    s_dget = s_dopen = s_dstream = s_dremove = s_dstate = NULL;
     show_home();
 }
 
@@ -426,6 +627,11 @@ static void on_back(lv_event_t *ev)
 
 static void on_all(lv_event_t *ev)
 {
+    if (!app_storage(NULL)) {
+        snprintf(s_status_text, sizeof(s_status_text), "Mount an SD card or USB drive to install apps.");
+        list_show();
+        return;
+    }
     /* Updates when there are any, otherwise every project app not on the card (a new card) */
     int n = 0;
     for (int i = 0; i < s_nitems; i++) {
@@ -451,6 +657,15 @@ static lv_obj_t *note(lv_obj_t *parent, const char *text)
     return l;
 }
 
+static bool name_has(const char *name, const char *q)
+{
+    size_t n = strlen(q);
+    if (!n) return true;
+    for (const char *p = name; *p; p++)
+        if (!strncasecmp(p, q, n)) return true;
+    return false;
+}
+
 /* Rebuilds the front page, keeping the focus on the same app or button */
 static void list_show(void)
 {
@@ -473,7 +688,7 @@ static void list_show(void)
 
     for (int c = 0; c < CAT_N; c++) {
         lv_obj_t *b = s_rail[c];
-        lv_obj_set_style_bg_opa(b, c == s_tab ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(b, c == s_tab && !s_search ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         char buf[48];
         if (c == CAT_INSTALLED && s_updates)
             snprintf(buf, sizeof(buf), "%s  %s (%d)", k_cat_symbol[c], k_cat_name[c], s_updates);
@@ -489,7 +704,8 @@ static void list_show(void)
     for (int i = 0; i < s_nitems; i++) missing += s_items[i].cat >= 0 && !s_items[i].path[0] && !s_items[i].community;
     for (int k = 0; k < 2 * s_nitems; k++) {                /* apps with an update first */
         const item_t *it = &s_items[k % s_nitems];
-        if (has_update(it) != (k < s_nitems) || !in_tab(it, s_tab) || s_nrows >= MAX_ITEMS) continue;
+        if (has_update(it) != (k < s_nitems) || s_nrows >= MAX_ITEMS) continue;
+        if (s_search ? !name_has(it->name, lv_textarea_get_text(s_ftext)) : !in_tab(it, s_tab)) continue;
         lv_obj_t *b = lv_obj_create(s_list);
         lv_obj_remove_style_all(b);
         lv_obj_set_size(b, row_w, 74);
@@ -519,7 +735,10 @@ static void list_show(void)
         lv_obj_set_pos(n, 78, 11);
         char line[160];
         const lx_appstore_app_t *a = it->cat >= 0 ? cat_app(it->cat) : NULL;
-        if (a && a->community)
+        if (it->data >= 0)
+            snprintf(line, sizeof(line), "%s", s_dat[it->data].description[0] ? s_dat[it->data].description :
+                     "Free game data");
+        else if (a && a->community)
             snprintf(line, sizeof(line), "By %s.  %s", a->author[0] ? a->author : "?", a->description);
         else if (a && a->description[0])
             snprintf(line, sizeof(line), "%s", a->description);
@@ -538,27 +757,47 @@ static void list_show(void)
         s_row_state[s_nrows] = st;
         s_nrows++;
     }
-    if (!s_cat_ok && s_tab != CAT_INSTALLED)
+    if (s_search && !s_nrows)
+        note(s_list, s_cat_ok ? "No app matches." : "No app matches. The app list is not loaded: only the apps "
+             "on the card are searched.");
+    else if (s_search)
+        ;
+    else if (!s_cat_ok && s_tab != CAT_INSTALLED)
         note(s_list, s_fetching ? "Reading the app list..." :
              lx_net_state() == LX_NET_CONNECTED ? "The app list could not be read. Open the Store again to retry." :
              "Connect to Wi-Fi (Settings, Wi-Fi) to see the apps online. Installed shows the apps on the card.");
     else if (!s_nrows && (s_tab == CAT_PROD || s_tab == CAT_EDU))
         note(s_list, "No apps here yet.\n\nMade one? Share it: see \"Sharing your app\" in the launcher's README on GitHub.");
+    else if (!s_nrows && s_tab == CAT_DATA)
+        note(s_list, "No game data in the Store yet.");
     else if (!s_nrows && s_tab == CAT_COMMUNITY)
         note(s_list, "No community apps yet.\n\nMade one? Share it: see \"Sharing your app\" in the launcher's README on GitHub.");
     else if (!s_nrows)
         note(s_list, s_tab == CAT_INSTALLED ? "No apps on the card yet." : "No apps here yet.");
 
     char buf[40];
-    if (s_updates) snprintf(buf, sizeof(buf), LV_SYMBOL_REFRESH " Update all (%d)", s_updates);
+    bool storage_mounted = app_storage(NULL);
+    if (!storage_mounted) snprintf(buf, sizeof(buf), LV_SYMBOL_WARNING " Storage required");
+    else if (s_updates) snprintf(buf, sizeof(buf), LV_SYMBOL_REFRESH " Update all (%d)", s_updates);
     else if (s_cat_ok && missing) snprintf(buf, sizeof(buf), LV_SYMBOL_DOWNLOAD " Install all (%d)", missing);
     else snprintf(buf, sizeof(buf), LV_SYMBOL_OK " Up to date");
     lv_label_set_text(lv_obj_get_child(s_all, 0), buf);
+    if (storage_mounted) {
+        lv_obj_clear_state(s_all, LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(s_all, C_BLUE, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_all, 0), C_TEXT, 0);
+    } else {
+        lv_obj_add_state(s_all, LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(s_all, C_PANEL, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_all, 0), C_DIM, 0);
+    }
     lv_label_set_text(s_status, s_status_text);
 
     ui_focus_clear();
     ui_focus_add(s_back);
-    ui_focus_add(s_all);
+    if (!s_search) ui_focus_add(s_find);
+    if (s_search && keep != s_back && keep != s_all) keep = NULL;   /* the first match, for Enter */
+    if (storage_mounted) ui_focus_add(s_all);
     for (int c = 0; c < CAT_N; c++) ui_focus_add(s_rail[c]);
     for (int k = 0; k < s_nrows; k++) ui_focus_add(lv_obj_get_child(s_list, k));
     lv_obj_t *to = NULL;
@@ -566,16 +805,100 @@ static void list_show(void)
         if (strcmp(s_row_id[k], keep_id) == 0) to = lv_obj_get_child(s_list, k);
     if (!to && keep_row >= 0 && s_nrows) to = lv_obj_get_child(s_list, keep_row < s_nrows ? keep_row : s_nrows - 1);
     if (!to && keep) to = keep;
+    if (s_search && !to) to = s_nrows ? lv_obj_get_child(s_list, 0) : s_find;   /* Enter opens the first match */
     if (!to) to = s_rail[s_tab];
     ui_focus_set(to);
 }
 
-static lv_obj_t *rail_button(lv_obj_t *parent, int y, int c)
+/* ── Search ── */
+
+static bool search_kb_shown(void) { return s_fkb && !lv_obj_has_flag(s_fkb, LV_OBJ_FLAG_HIDDEN); }
+
+/* The on-screen keyboard over the lower part (none while a real keyboard is attached) */
+static void search_kb(bool show)
+{
+    show = show && !lx_input_keyboard_attached();
+    if (show) lv_obj_remove_flag(s_fkb, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_fkb, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_height(s_list, 396 + ui_dy() - (show ? FIND_KB_H - 12 : 0));
+}
+
+static void search_open(const char *text)
+{
+    s_search = true;
+    lv_obj_add_flag(s_status, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_find, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_ftext, LV_OBJ_FLAG_HIDDEN);
+    lv_textarea_set_text(s_ftext, text);
+    lv_obj_add_state(s_ftext, LV_STATE_FOCUSED);   /* the caret shows */
+    search_kb(true);
+    list_show();
+}
+
+/* The pill and the status line back; the list is not rebuilt here */
+static void search_end(void)
+{
+    s_search = false;
+    lv_obj_add_flag(s_ftext, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_status, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_find, LV_OBJ_FLAG_HIDDEN);
+    search_kb(false);
+}
+
+static void search_close(void)
+{
+    search_end();
+    lv_obj_t *f = ui_focus_get();
+    list_show();
+    if (!f || lv_obj_get_parent(f) == s_list) ui_focus_set(s_find);
+}
+
+static void on_find(lv_event_t *ev)       { if (!s_search) search_open(""); }
+static void on_ftext_click(lv_event_t *ev) { if (s_search && !search_kb_shown()) { search_kb(true); list_show(); } }
+static void on_ftext_changed(lv_event_t *ev) { if (s_search) list_show(); }
+
+static void on_fkb(lv_event_t *ev)
+{
+    if (lv_event_get_code(ev) == LV_EVENT_CANCEL) {
+        search_close();
+        return;
+    }
+    search_kb(false);                   /* OK: the matches get the whole list, the first focused */
+    list_show();
+}
+
+lv_obj_t *store_keyboard(void)
+{
+    return s_scr && lv_screen_active() == s_scr && s_search && search_kb_shown() && !s_confirm ? s_fkb : NULL;
+}
+
+bool store_key(int code, int text)
+{
+    if (!s_scr || lv_screen_active() != s_scr || s_confirm || lv_obj_get_child_count(lv_layer_top())) return false;
+    if (!s_search) {
+        if (!isalnum(text)) return false;
+        char first[2] = { (char)text, 0 };      /* a letter starts a search */
+        search_open(first);
+        return true;
+    }
+    if (code == 0x2A) {                         /* Backspace */
+        lv_textarea_delete_char(s_ftext);
+        return true;
+    }
+    if (code == 0x28 || code == 0x58 || code == 0x29) return false;     /* Enter opens, Esc goes back */
+    if (text >= 32 && text < 127) {
+        lv_textarea_add_char(s_ftext, (char)text);
+        return true;
+    }
+    return false;
+}
+
+static lv_obj_t *rail_button(lv_obj_t *parent, int y, int h, int c)
 {
     lv_obj_t *b = lv_obj_create(parent);
     lv_obj_remove_style_all(b);
     lv_obj_set_pos(b, 0, y);
-    lv_obj_set_size(b, lv_pct(100), 42);
+    lv_obj_set_size(b, lv_pct(100), h);
     lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     ui_focus_style(b, 10);
@@ -598,8 +921,9 @@ static void on_detail_back(lv_event_t *ev)
 static void on_get(lv_event_t *ev)
 {
     item_t *it = item_by_id(s_detail_id);
-    if (!it || it->cat < 0 || it->cat == s_doing || queued(it->cat)) return;
-    install_add(it->cat);
+    int key = it ? item_key(it) : -1;
+    if (key < 0 || key == s_doing || queued(key)) return;
+    install_add(key);
     detail_show();
 }
 
@@ -607,6 +931,18 @@ static void on_open(lv_event_t *ev)
 {
     item_t *it = item_by_id(s_detail_id);
     if (it && it->path[0]) home_launch(it->path);
+}
+
+static void on_stream(lv_event_t *ev)
+{
+    item_t *it = item_by_id(s_detail_id);
+    if (!it || it->cat < 0 || s_doing >= 0 || s_streaming || s_nqueue || s_fetching ||
+        lx_appstore_state() != LX_APPSTORE_IDLE) return;
+    s_doing = it->cat;
+    s_streaming = true;
+    snprintf(s_status_text, sizeof(s_status_text), "Loading %s into PSRAM...", it->name);
+    lx_appstore_stream(it->cat);
+    detail_show();
 }
 
 static void confirm_close(void)
@@ -635,6 +971,22 @@ static void on_remove_yes(lv_event_t *ev)
     if (item_by_id(s_detail_id)) detail_show();     /* still in the catalogue */
     else list_show();
     if (!ok) ui_message("Remove", "Some of its files could not be removed. Use the Files app to see what is left.");
+}
+
+bool store_app_dir(const char *papp, char *dir, int len)
+{
+    return papp && app_dir(papp, dir, len);
+}
+
+int store_remove_app(const char *papp)
+{
+    char dir[160];
+    if (!store_app_dir(papp, dir, sizeof(dir)) || s_doing >= 0 || s_nqueue) return -1;
+    bool ok = rm_tree(dir, 0);
+    ESP_LOGI(TAG, "removed %s from the home screen: %s", dir, ok ? "ok" : "failed");
+    s_changed = true;
+    if (s_items) items_refresh();
+    return ok ? 1 : 0;
 }
 
 static void on_remove_no(lv_event_t *ev)
@@ -682,6 +1034,59 @@ static void size_text(long size, char *buf, int len)
     else snprintf(buf, len, "%ld KB", (size + 999) / 1000);
 }
 
+/* The page of a data pack: what it is, for which app, where it goes; Install while it isn't there */
+static void data_detail(const item_t *it)
+{
+    const lx_appstore_data_t *d = &s_dat[it->data];
+    int w = 752 + ui_dx();
+    item_t *app = d->app[0] ? item_by_id(d->app) : NULL;
+    lv_obj_t *ic = ui_icon(s_dbody, it->icon, d->app[0] ? d->app : d->id, it->name, 96);
+    lv_obj_set_pos(ic, 0, 0);
+    lv_obj_t *n = ui_label(s_dbody, &lv_font_montserrat_28, C_TEXT, it->name);
+    lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(n, w - 120, 36);
+    lv_obj_set_pos(n, 116, 4);
+    char buf[200], size[16], un[16];
+    size_text(d->size, size, sizeof(size));
+    size_text(d->unpacked, un, sizeof(un));
+    snprintf(buf, sizeof(buf), "Game data   " LV_SYMBOL_RIGHT "  version %s,  %s (%s on the card)%s%s", d->version, size,
+             un, app ? ",  for " : "", app ? app->name : "");
+    lv_obj_t *m = ui_label(s_dbody, &lv_font_montserrat_16, C_ACCENT, buf);
+    lv_obj_set_pos(m, 118, 46);
+    lv_obj_t *t = ui_label(s_dbody, &lv_font_montserrat_20, C_TEXT, d->description[0] ? d->description :
+                           "Free game data.");
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(t, w);
+    lv_obj_set_pos(t, 0, 124);
+    const char *root = NULL;
+    if (it->have) snprintf(buf, sizeof(buf), LV_SYMBOL_SD_CARD "  Installed in %s. Files there are never replaced.",
+                           d->folder);
+    else if (app_storage(&root)) snprintf(buf, sizeof(buf), LV_SYMBOL_SD_CARD "  Not installed. It goes to %.*s/%s.",
+                                          (int)(strlen(root) - 5), root, d->folder);
+    else snprintf(buf, sizeof(buf), LV_SYMBOL_WARNING "  Mount an SD card or USB drive to install it.");
+    lv_obj_t *inst = ui_label(s_dbody, &lv_font_montserrat_16, C_DIM, buf);
+    lv_label_set_long_mode(inst, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(inst, w, 22);
+    lv_obj_set_pos(inst, 0, 250 + ui_dy() / 2);
+
+    int by = 334 + ui_dy(), key = item_key(it);
+    bool busy = key == s_doing || queued(key);
+    if (!it->have && !busy && root) s_dget = ui_button(s_dbody, 0, by, 260, LV_SYMBOL_DOWNLOAD " Install", on_get);
+    s_dstate = ui_label(s_dbody, &lv_font_montserrat_20, C_ACCENT, "");
+    lv_obj_set_pos(s_dstate, s_dget ? 282 : 6, by + 10);
+    if (key == s_doing) {
+        item_state(it, size, sizeof(size));
+        snprintf(buf, sizeof(buf), "Installing... %s", size);
+        lv_label_set_text(s_dstate, buf);
+    } else if (queued(key)) {
+        lv_label_set_text(s_dstate, "Waiting to install");
+    }
+    ui_focus_clear();
+    ui_focus_add(s_dback);
+    if (s_dget) ui_focus_add(s_dget);
+    ui_focus_set(s_dget ? s_dget : s_dback);
+}
+
 /* Fills the app page of s_detail_id; back to the front page when it is gone */
 static void detail_show(void)
 {
@@ -694,7 +1099,11 @@ static void detail_show(void)
     ui_focus_drop();
     if (lv_screen_active() != s_dscr) lv_screen_load(s_dscr);
     lv_obj_clean(s_dbody);
-    s_dget = s_dopen = s_dremove = NULL;
+    s_dget = s_dopen = s_dstream = s_dremove = NULL;
+    if (it->data >= 0) {
+        data_detail(it);
+        return;
+    }
     const lx_appstore_app_t *a = it->cat >= 0 ? cat_app(it->cat) : NULL;
     int w = 752 + ui_dx();
 
@@ -759,12 +1168,30 @@ static void detail_show(void)
     lv_obj_set_size(inst, w, 22);
     lv_obj_set_pos(inst, 0, 250 + ui_dy() / 2);
 
+    const char *install_root = NULL;
+    if (a && !bsp_sdcard_mounted() && app_storage(&install_root) &&
+        install_root && !strncmp(install_root, "/usb", 4)) {
+        lv_obj_t *warning = ui_label(s_dbody, &lv_font_montserrat_14, C_ORANGE,
+                                     LV_SYMBOL_WARNING " No SD card: apps that save data/settings under /sd may not persist it.");
+        lv_label_set_long_mode(warning, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(warning, w, 22);
+        lv_obj_set_pos(warning, 0, 278 + ui_dy() / 2);
+    }
+
     /* Buttons along the bottom of the page */
     int by = 334 + ui_dy();
     int bx = 0;
     char state[24];
     item_state(it, state, sizeof(state));
-    bool busy = it->cat >= 0 && (it->cat == s_doing || queued(it->cat));
+    bool busy = it->cat >= 0 && (it->cat == s_doing || queued(it->cat) || s_nqueue);
+    /* Keep catalogue launch available even when a local SD copy exists. The
+     * Store's Launch action deliberately streams the catalogue build into
+     * PSRAM, which is useful for testing a newer build without replacing the
+     * installed copy. */
+    if (a && !busy) {
+        s_dstream = ui_button(s_dbody, bx, by, 220, LV_SYMBOL_PLAY " Launch", on_stream);
+        bx += 236;
+    }
     if (a && !busy) {
         const char *verb = !it->path[0] ? LV_SYMBOL_DOWNLOAD " Install" :
                            has_update(it) ? LV_SYMBOL_REFRESH " Update" : LV_SYMBOL_REFRESH " Reinstall";
@@ -785,7 +1212,7 @@ static void detail_show(void)
     s_dstate = ui_label(s_dbody, &lv_font_montserrat_20, C_ACCENT, "");
     lv_obj_set_pos(s_dstate, bx + 6, by + 10);
     if (it->cat >= 0 && it->cat == s_doing) {
-        snprintf(buf, sizeof(buf), "Installing... %s", state);
+        snprintf(buf, sizeof(buf), s_streaming ? "Loading into PSRAM... %s" : "Installing... %s", state);
         lv_label_set_text(s_dstate, buf);
     } else if (it->cat >= 0 && queued(it->cat)) {
         lv_label_set_text(s_dstate, "Waiting to install");
@@ -795,13 +1222,16 @@ static void detail_show(void)
     ui_focus_add(s_dback);
     if (s_dget) ui_focus_add(s_dget);
     if (s_dopen) ui_focus_add(s_dopen);
+    if (s_dstream) ui_focus_add(s_dstream);
     if (s_dremove) ui_focus_add(s_dremove);
     /* The buttons are new objects: Back stays focused when it was chosen over them;
      * after an install (no buttons meanwhile) the focus goes to Open */
     static bool had_buttons;
-    lv_obj_t *to = s_dget && (!it->path[0] || has_update(it)) ? s_dget : s_dopen ? s_dopen : s_dget ? s_dget : s_dback;
+    lv_obj_t *to = s_dstream ? s_dstream :
+                   s_dget && (!it->path[0] || has_update(it)) ? s_dget :
+                   s_dopen ? s_dopen : s_dget ? s_dget : s_dback;
     if (keep == s_dback && had_buttons) to = s_dback;
-    had_buttons = s_dget || s_dopen;
+    had_buttons = s_dget || s_dopen || s_dstream;
     ui_focus_set(to);
 }
 
@@ -814,17 +1244,48 @@ void store_build(void)
     s_back = ui_button(s_scr, 16, 14, 56, LV_SYMBOL_LEFT, on_back);
     lv_obj_t *t = ui_label(s_scr, &lv_font_montserrat_28, C_TEXT, "Store");
     lv_obj_set_pos(t, 92, 20);
+    s_find = ui_button(s_scr, 184, 14, 150, "Search", on_find);
+    lv_obj_set_style_pad_left(lv_obj_get_child(s_find, 0), 24, 0);   /* room for the magnifier */
+    lv_obj_t *lens = lv_obj_create(s_find);     /* magnifier, as the home screen's: a ring and a handle */
+    lv_obj_remove_style_all(lens);
+    lv_obj_remove_flag(lens, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(lens, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_align(lens, LV_ALIGN_LEFT_MID, 0, -3);
+    lv_obj_set_size(lens, 14, 14);
+    lv_obj_set_style_radius(lens, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(lens, 2, 0);
+    lv_obj_set_style_border_color(lens, C_TEXT, 0);
+    static const lv_point_precise_t handle[] = { { 0, 0 }, { 5, 5 } };
+    lv_obj_t *hl = lv_line_create(s_find);
+    lv_line_set_points(hl, handle, 2);
+    lv_obj_add_flag(hl, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_align(hl, LV_ALIGN_LEFT_MID, 12, 7);
+    lv_obj_set_style_line_width(hl, 3, 0);
+    lv_obj_set_style_line_rounded(hl, true, 0);
+    lv_obj_set_style_line_color(hl, C_TEXT, 0);
     s_status = ui_label(s_scr, &lv_font_montserrat_16, C_DIM, "");
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
-    lv_obj_set_size(s_status, 290 + dx, 20);
-    lv_obj_set_pos(s_status, 196, 28);
-    s_all = ui_button(s_scr, 500 + dx, 14, 284, "", on_all);
+    lv_obj_set_size(s_status, 200 + dx, 20);
+    lv_obj_set_pos(s_status, 346, 28);
+    s_all = ui_button(s_scr, 554 + dx, 14, 230, "", on_all);
+    s_ftext = lv_textarea_create(s_scr);        /* search field, over the pill and the status line */
+    lv_obj_set_pos(s_ftext, 184, 10);
+    lv_obj_set_size(s_ftext, 362 + dx, 52);
+    lv_textarea_set_one_line(s_ftext, true);
+    lv_textarea_set_max_length(s_ftext, 31);
+    lv_textarea_set_placeholder_text(s_ftext, "Search the Store");
+    lv_obj_set_style_text_font(s_ftext, &lv_font_montserrat_24, 0);
+    lv_textarea_set_cursor_click_pos(s_ftext, true);
+    lv_obj_add_event_cb(s_ftext, on_ftext_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(s_ftext, on_ftext_click, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_ftext, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *rail = ui_panel(s_scr, 16, 72, 176, 396 + dy, 14);
     lv_obj_set_style_pad_all(rail, 6, 0);
-    int step = dy >= 40 ? 50 : 46;      /* 8 rows fit the 480-high screen too */
+    int step = dy >= 40 ? 50 : 42;      /* 9 rows fit the 480-high screen too */
     for (int c = 0; c < CAT_N; c++)     /* a small gap above Community and above Installed */
-        s_rail[c] = rail_button(rail, c * step + (c >= CAT_COMMUNITY) * 4 + (c >= CAT_INSTALLED) * 4, c);
+        s_rail[c] = rail_button(rail, c * step + (c >= CAT_COMMUNITY) * 4 + (c >= CAT_INSTALLED) * 4,
+                                step >= 46 ? 42 : step - 4, c);
 
     s_list = lv_obj_create(s_scr);
     lv_obj_set_pos(s_list, 202, 72);
@@ -836,6 +1297,17 @@ void store_build(void)
     lv_obj_set_style_pad_row(s_list, 4, 0);
     lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
+
+    s_fkb = lv_keyboard_create(s_scr);
+    lv_obj_set_size(s_fkb, 800 + dx, FIND_KB_H);
+    lv_obj_align(s_fkb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_text_font(s_fkb, &lv_font_montserrat_24, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_fkb, C_ACCENT, LV_PART_ITEMS | LV_STATE_FOCUSED);   /* the pad's key */
+    lv_obj_set_style_text_color(s_fkb, C_BG_TOP, LV_PART_ITEMS | LV_STATE_FOCUSED);
+    lv_keyboard_set_textarea(s_fkb, s_ftext);
+    lv_obj_add_event_cb(s_fkb, on_fkb, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(s_fkb, on_fkb, LV_EVENT_CANCEL, NULL);
+    lv_obj_add_flag(s_fkb, LV_OBJ_FLAG_HIDDEN);
 
     s_dscr = ui_screen();
     s_dback = ui_button(s_dscr, 16, 14, 56, LV_SYMBOL_LEFT, on_detail_back);
@@ -877,6 +1349,15 @@ bool store_back(void)
         list_show();
         return true;
     }
+    if (lv_screen_active() == s_scr && s_search) {
+        if (search_kb_shown()) {        /* first B: the keyboard goes, the matches stay */
+            search_kb(false);
+            list_show();
+        } else {
+            search_close();
+        }
+        return true;
+    }
     if (lv_screen_active() == s_scr) {
         leave();
         return true;
@@ -893,6 +1374,101 @@ bool store_focus(void)
 }
 
 bool store_installing(void)     { return s_doing >= 0 || s_nqueue; }
+
+/* ── The queue for other screens (setup) ───────────────────────────────── */
+
+bool store_catalogue_ready(void)  { return s_cat_ok; }
+bool store_queue_busy(void)       { return s_doing >= 0 || s_nqueue; }
+
+static int key_of(const char *id)
+{
+    for (int i = 0; i < s_ncat; i++)
+        if (strcmp(s_cat[i].id, id) == 0) return i;
+    for (int d = 0; d < s_ndat; d++)
+        if (strcmp(s_dat[d].id, id) == 0) return DATA_KEY(d);
+    return -1;
+}
+
+bool store_queue_add(const char *id)
+{
+    int key = s_cat_ok && id ? key_of(id) : -1;
+    if (key < 0 || s_streaming) return false;
+    if (!s_items) items_refresh();      /* an installed app is updated where it is */
+    install_add(key);
+    return true;
+}
+
+store_q_t store_queue_state(const char *id, int *percent)
+{
+    int key = s_cat_ok && id ? key_of(id) : -1;
+    if (percent) *percent = 0;
+    if (key < 0) return STORE_Q_NONE;
+    if (key == s_doing && !s_streaming) {
+        if (percent && lx_appstore_state() == LX_APPSTORE_BUSY) *percent = lx_appstore_percent();
+        return STORE_Q_DOING;
+    }
+    if (queued(key)) return STORE_Q_WAITING;
+    return (store_q_t)s_result[key];
+}
+
+void store_queue_cancel(void)
+{
+    s_nqueue = 0;                       /* the one being written finishes */
+    redraw();
+}
+
+int store_catalogue_status(void)
+{
+    return s_fetching && !s_cat_early ? STORE_CAT_READING : s_cat_ok ? STORE_CAT_READY : s_fetch_failed ? STORE_CAT_FAILED : STORE_CAT_NONE;
+}
+
+int store_fetch_percent(void)
+{
+    return s_fetching ? lx_appstore_percent() : -1;
+}
+
+void store_fetch_now(void)
+{
+    if (lx_net_state() == LX_NET_CONNECTED && idle()) {
+        s_fetch_failed = false;
+        fetch();
+    }
+}
+
+int store_entries(store_entry_t *out, int max)
+{
+    if (!s_cat_ok) return 0;
+    items_refresh();
+    int n = 0;
+    for (int i = 0; i < s_nitems && n < max; i++) {
+        const item_t *it = &s_items[i];
+        if (it->cat < 0 && it->data < 0) continue;          /* only on the card */
+        store_entry_t *e = &out[n++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->id, sizeof(e->id), "%s", it->id);
+        snprintf(e->name, sizeof(e->name), "%s", it->name);
+        if (it->data >= 0) {
+            const lx_appstore_data_t *d = &s_dat[it->data];
+            snprintf(e->app, sizeof(e->app), "%s", d->app);
+            e->bytes = d->unpacked > d->size ? d->unpacked : d->size;
+            e->group = STORE_G_DATA;
+            e->have = it->have;
+            continue;
+        }
+        const lx_appstore_app_t *a = &s_cat[it->cat];
+        e->bytes = a->size + lx_appstore_codec_bytes(a);
+        e->have = it->path[0] != 0;
+        e->group = it->community ? STORE_G_COMMUNITY : it->category == CAT_EMU ? STORE_G_EMU :
+                   it->category == CAT_GAMES ? STORE_G_GAMES : it->category == CAT_EDU ? STORE_G_EDU :
+                   it->category == CAT_PROD ? STORE_G_PROD : STORE_G_TOOLS;
+    }
+    return n;
+}
+
+void store_set_root(const char *volume)
+{
+    snprintf(s_root_pref, sizeof(s_root_pref), "%s", volume ? volume : "");
+}
 int store_updates(void)         { return s_updates; }
 
 bool store_take_changed(void)
@@ -914,18 +1490,19 @@ static void redraw(void)
 static void show_percent(int pct)
 {
     char buf[48];
-    const lx_appstore_app_t *a = cat_app(s_doing);
-    if (!a) return;
-    snprintf(s_status_text, sizeof(s_status_text), "Installing %s... %d%%", a->name, pct);
+    const char *id = key_id(s_doing);
+    if (!id[0]) return;
+    snprintf(s_status_text, sizeof(s_status_text), s_streaming ? "Loading %s into PSRAM... %d%%" : "Installing %s... %d%%",
+             key_name(s_doing), pct);
     if (lv_screen_active() == s_scr) {
         lv_label_set_text(s_status, s_status_text);
         for (int k = 0; k < s_nrows; k++) {
-            if (strcmp(s_row_id[k], a->id) != 0) continue;
+            if (strcmp(s_row_id[k], id) != 0) continue;
             snprintf(buf, sizeof(buf), "%d%%", pct);
             lv_label_set_text(s_row_state[k], buf);
         }
-    } else if (lv_screen_active() == s_dscr && s_dstate && strcmp(s_detail_id, a->id) == 0) {
-        snprintf(buf, sizeof(buf), "Installing... %d%%", pct);
+    } else if (lv_screen_active() == s_dscr && s_dstate && strcmp(s_detail_id, id) == 0) {
+        snprintf(buf, sizeof(buf), s_streaming ? "Loading into PSRAM... %d%%" : "Installing... %d%%", pct);
         lv_label_set_text(s_dstate, buf);
     }
 }
@@ -934,11 +1511,24 @@ void store_tick(void)
 {
     static int shown = -1;
     static bool tried;
+    static int storage_seen = -1;
+    int storage_now = app_storage(NULL) ? 1 : 0;
+    if (storage_now != storage_seen) {
+        storage_seen = storage_now;
+        if (lv_screen_active() == s_scr) list_show();
+    }
     if (!tried && lx_net_state() == LX_NET_CONNECTED && idle()) {
         tried = true;                   /* once Wi-Fi is up: the update count for the tile */
         fetch();
     }
     lx_appstore_state_t st = lx_appstore_state();
+    if (st == LX_APPSTORE_BUSY && s_fetching && !s_cat_early && lx_appstore_listed()) {
+        cat_take();                     /* the list now; the data files and icons are still coming */
+        s_cat_early = true;
+        items_refresh();
+        ESP_LOGI(TAG, "catalogue listed: %d apps (icons still coming)", s_ncat);
+        redraw();
+    }
     if (st == LX_APPSTORE_BUSY) {
         int pct = lx_appstore_percent();
         if (pct == shown) return;
@@ -954,16 +1544,41 @@ void store_tick(void)
     if (st == LX_APPSTORE_IDLE) return;
     char err[112];
     snprintf(err, sizeof(err), "%s", lx_appstore_error());
+    if (s_streaming && s_doing >= 0) {
+        const lx_appstore_app_t *a = cat_app(s_doing);
+        void *image = NULL;
+        size_t image_len = 0;
+        bool got_image = st == LX_APPSTORE_DONE && lx_appstore_take_stream(&image, &image_len);
+        char path[160] = "";
+        if (a) {
+            if (a->folder[0])
+                snprintf(path, sizeof(path), APPS_DIR "/%s/%s/%s", a->folder, a->dir, a->file);
+            else
+                snprintf(path, sizeof(path), APPS_DIR "/%s/%s", a->dir, a->file);
+        }
+        lx_appstore_reset();
+        s_streaming = false;
+        s_doing = -1;
+        shown = -1;
+        if (got_image && path[0]) {
+            ESP_LOGI(TAG, "launching %s from PSRAM without installing", path);
+            home_launch_memory(path, image, image_len);
+            return;
+        }
+        if (image) heap_caps_free(image);
+        snprintf(s_status_text, sizeof(s_status_text), LV_SYMBOL_WARNING " %s",
+                 err[0] ? err : "Could not launch app from PSRAM");
+        redraw();
+        ui_message("Could not launch app", err[0] ? err : "The downloaded app could not be launched from PSRAM.");
+        return;
+    }
     lx_appstore_reset();
     shown = -1;
     if (s_fetching) {
         s_fetching = false;
         if (st == LX_APPSTORE_DONE) {
-            if (!s_cat) s_cat = heap_caps_calloc(LX_APPSTORE_MAX, sizeof(lx_appstore_app_t), MALLOC_CAP_SPIRAM);
-            if (!s_cat) abort();
-            s_ncat = lx_appstore_count();
-            for (int i = 0; i < s_ncat; i++) s_cat[i] = *lx_appstore_app(i);
-            s_cat_ok = true;
+            if (!s_cat_early) cat_take();
+            s_cat_early = false;
             bool pads = lx_appstore_gamepads_updated();
             if (pads) lx_input_pad_reload_maps();
             items_refresh();
@@ -971,21 +1586,28 @@ void store_tick(void)
                      pads ? ", controller database updated" : "");
         } else {
             snprintf(s_status_text, sizeof(s_status_text), LV_SYMBOL_WARNING " %s", err);
+            s_fetch_failed = true;
             items_refresh();
         }
+        s_cat_early = false;
         ESP_LOGI(TAG, "catalogue %s: %d apps, %d updates", st == LX_APPSTORE_DONE ? "read" : "failed",
                  s_ncat, s_updates);
         redraw();
+        install_next();                 /* what was picked while it ran */
         return;
     }
     if (s_doing < 0) return;
-    const lx_appstore_app_t *a = cat_app(s_doing);
+    int key = s_doing;
     s_doing = -1;
     if (st == LX_APPSTORE_DONE) {
         s_changed = true;
-        snprintf(s_status_text, sizeof(s_status_text), "%s %s installed", a->name, a->version);
+        s_fails = 0;
+        s_result[key] = STORE_Q_DONE;
+        const lx_appstore_app_t *a = key_data(key) ? NULL : cat_app(key);
+        snprintf(s_status_text, sizeof(s_status_text), "%s %s installed", key_name(key), a ? a->version : "");
     } else {
-        s_nqueue = 0;                   /* the rest would likely fail too */
+        s_result[key] = STORE_Q_FAILED;
+        if (++s_fails >= MAX_FAILS) queue_drop_all();   /* the rest would likely fail too */
         snprintf(s_status_text, sizeof(s_status_text), LV_SYMBOL_WARNING " %s", err);
     }
     items_refresh();

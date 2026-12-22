@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LVGL Demo (education): links its own LVGL 9.2.2 (launcher/managed_components; lv_conf.h here).
+"""LVGL Demo (education): links its own LVGL 9.6.1 (launcher/managed_components; lv_conf.h here).
     python apps/education/lvgl_demo/build.py  -> SDcard/apps/Education/lvgl_demo/lvgl_demo.papp"""
 import os
 import sys

@@ -151,3 +151,20 @@ uint64_t bsp_app_gpio_mask(void)
 {
     return 0;
 }
+
+/* The C6 on SDIO (esp_hosted), the P4 Function EV board's pins */
+const bsp_c6_sdio_t *bsp_c6_sdio(void)
+{
+    static const bsp_c6_sdio_t c6 = {
+        .slot = 1, .width = 4,
+        .clk = 18, .cmd = 19, .d0 = 14, .d1 = 15, .d2 = 16, .d3 = 17,
+        .reset = 54, .clock_khz = 40000, .queue = 12,
+    };
+    return &c6;
+}
+
+/* Brownout detector level (bsp.h): 5 = trips at a lower voltage than IDF's default 7, as this board has always run */
+int bsp_brownout_level(void)
+{
+    return 5;
+}

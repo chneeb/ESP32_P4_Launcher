@@ -33,6 +33,8 @@ extern "C" {
 #define BSP_CAP_MIC       (1u << 12)  /* a microphone: bsp_audio_in_* */
 #define BSP_CAP_BATTERY_ASK (1u << 13) /* bsp_battery_mv can't tell an empty connector from a full cell: the
                                          launcher shows the battery only when Settings says one is fitted */
+#define BSP_CAP_C6_NO_BT  (1u << 14)  /* don't use the C6 for Bluetooth (its firmware has none, or it was never tested
+                                         with it): Bluetooth only on a USB dongle */
 
 typedef struct {
     const char *id;            /* "guition_p4_43"                       */
@@ -107,13 +109,14 @@ int       bsp_audio_rate(void);
  * returns frames written. */
 size_t    bsp_audio_write(const int16_t *stereo, size_t frames, uint32_t timeout_ms);
 void      bsp_audio_volume(int percent);          /* 0 = mute                    */
-/* Microphone (BSP_CAP_MIC): mono 16-bit at bsp_audio_rate(), only between start and stop.
+/* Microphone (BSP_CAP_MIC): mono 16-bit at bsp_audio_in_rate(), only between start and stop.
  * read blocks until frames are in or timeout_ms passes; returns frames read. The launcher
  * has weak defaults (no microphone) for boards without one. */
 esp_err_t bsp_audio_in_start(void);
 void      bsp_audio_in_stop(void);
+int       bsp_audio_in_rate(void);                 /* 0 when the board has no microphone */
 size_t    bsp_audio_in_read(int16_t *mono, size_t frames, uint32_t timeout_ms);
-void      bsp_audio_in_gain(int db);              /* analog gain, 0..42 dB       */
+void      bsp_audio_in_gain(int db);              /* input gain, hardware or PCM, 0..42 dB */
 
 /* ── Buttons and analog inputs ─────────────────────────────────────────────
  * Buttons on the board (or an add-on found at init), decoded into the
@@ -251,6 +254,28 @@ esp_err_t bsp_camera_control_get(int id, int32_t *value, int32_t *min, int32_t *
  * its interrupts. Asked at each app start (a board may leave out pins an add-on it found uses). Boards that
  * don't define it give apps no pins (weak version in the launcher answers 0). */
 uint64_t bsp_app_gpio_mask(void);
+
+/* ── ESP32-C6 on SDIO (esp_hosted) ───────────────────────────────────────────
+ * How the board wires its C6, handed to esp_hosted before it starts (lx_net_hosted_start, right after
+ * bsp_init), so one image can serve boards wired differently (docs/MULTI_BOARD_PLAN.md). NULL = the
+ * build's own esp_hosted settings (boards with the C6 on SPI, or none). */
+typedef struct {
+    uint8_t  slot;              /* SDMMC slot (1: slot 0 is the SD card)        */
+    uint8_t  width;             /* data lines: 1 or 4                           */
+    int8_t   clk, cmd, d0, d1, d2, d3;
+    int8_t   reset;             /* the C6's EN line                             */
+    uint16_t clock_khz;
+    uint16_t queue;             /* TX and RX queue size; 0 = the build's        */
+} bsp_c6_sdio_t;
+const bsp_c6_sdio_t *bsp_c6_sdio(void);
+
+/* ── Power limits the board needs (were sdkconfig.board options) ─────────────
+ * Wi-Fi transmit power cap in 0.25 dBm units after every radio start; 0 = the radio's default (the Tab5's
+ * supply dips at full power: brownout / watchdog resets while joining). */
+int bsp_wifi_max_tx_qdbm(void);
+/* Brownout detector level 0..7 set right after bsp_init (higher = trips at a higher voltage); -1 = keep
+ * the build's CONFIG_ESP_BROWNOUT_DET_LVL. */
+int bsp_brownout_level(void);
 
 #ifdef __cplusplus
 }

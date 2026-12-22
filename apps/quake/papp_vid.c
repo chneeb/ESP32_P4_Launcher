@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <stdlib.h>
 
 #include "quakedef.h"
 #include "d_local.h"
@@ -33,10 +34,22 @@ static int16_t *s_zbuffer = NULL;
 #define SURFCACHE_SIZE (640 * 1024)
 static uint8_t *s_surfcache = NULL;
 
-/* Double-buffered surface data */
-static uint8_t *s_surface_data[2] = { NULL, NULL };
+/* Frame buffers: 2 drawn in turn, 3 when frames go out on core 1 (2 queued + the one being drawn) */
+#define MAX_SURFACES 3
+static uint8_t *s_surface_data[MAX_SURFACES];
 static uint16_t *s_surface_palette[2] = { NULL, NULL };
-static int current_surface = 0;
+static int current_surface = 0, s_nsurf = 2;
+
+/* qvid_pipe.c: conversion + present on core 1 while the game draws the next frame */
+bool qvp_start(uint16_t *rgb, int w, int h, void (*present)(const uint16_t *rgb, int w, int h));
+int qvp_depth(void);
+void qvp_submit(const uint8_t *frame, const uint16_t *lut);
+static bool s_pipe;
+
+static void present_rgb(const uint16_t *rgb, int w, int h)
+{
+    _papp_svc->display_write_frame_custom(rgb, w, h, 2.0f, false);
+}
 
 const unsigned short *const d_8to16table = NULL;
 const unsigned *const d_8to24table = NULL;
@@ -80,8 +93,11 @@ void VID_Init(unsigned char *palette)
         return;
     }
 
-    /* Allocate Z-buffer in PSRAM */
-    s_zbuffer = (int16_t *)_papp_svc->mem_caps_alloc(
+    /* Z-buffer: internal SRAM when there is room (D_DrawZSpans + the span drawers read and write it
+     * every frame), else PSRAM */
+    extern void *qmem_fast(size_t size, size_t keep);
+    s_zbuffer = getenv("QUAKE_ZPSRAM") ? NULL : (int16_t *)qmem_fast(BASEWIDTH * BASEHEIGHT * sizeof(int16_t), 64 * 1024);
+    if (!s_zbuffer) s_zbuffer = (int16_t *)_papp_svc->mem_caps_alloc(
         BASEWIDTH * BASEHEIGHT * sizeof(int16_t), PAPP_MEM_CAP_SPIRAM);
     if (!s_zbuffer) {
         _papp_svc->log_printf("QUAKE: Failed to allocate zbuffer\n");
@@ -109,8 +125,23 @@ void VID_Init(unsigned char *palette)
     vid.maxwarpheight = WARP_HEIGHT;
     vid.recalc_refdef = 1;
 
+#ifndef QVID_NOPIPE
+    if (qvp_depth() + 1 <= MAX_SURFACES) {
+        int n = qvp_depth() + 1;
+        for (int i = 2; i < n; i++) {
+            s_surface_data[i] = (uint8_t *)_papp_svc->mem_caps_alloc(BASEWIDTH * BASEHEIGHT, PAPP_MEM_CAP_SPIRAM);
+            if (!s_surface_data[i]) n = 0;
+            else __builtin_memset(s_surface_data[i], 0, BASEWIDTH * BASEHEIGHT);
+        }
+        if (n) { s_nsurf = n; s_pipe = qvp_start(s_conv_buf, BASEWIDTH, BASEHEIGHT, present_rgb); }
+        if (!s_pipe) s_nsurf = 2;
+    }
+#endif
+    _papp_svc->log_printf("QUAKE VID_Init: frames out %s\n", s_pipe ? "on core 1" : "on the game thread");
+
     d_pzbuffer = (short *)s_zbuffer;
     D_InitCaches(s_surfcache, SURFCACHE_SIZE);
+    { extern void qmem_autoload(const void *p, size_t n); qmem_autoload(s_surfcache, SURFCACHE_SIZE); }
 
     VID_SetPalette(palette);
 
@@ -147,6 +178,13 @@ void VID_Update(vrect_t *rects)
             palette_lut[i] = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
         }
         palette_dirty = false;
+    }
+
+    if (s_pipe) {
+        qvp_submit(surf_data, palette_lut);
+        current_surface = (current_surface + 1) % s_nsurf;
+        vid.buffer = vid.conbuffer = s_surface_data[current_surface];
+        return;
     }
 
     /* Convert 8bpp indexed → RGB565 using palette LUT */

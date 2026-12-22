@@ -68,7 +68,7 @@ static uint8_t s_kbd_mods, s_kbd_keys[6];
 static uint8_t s_keymap[32];                /* bitmap of HID usages down */
 static uint16_t s_injected_key;
 static esp_timer_handle_t s_key_release, s_chord_tick;
-static papp_input_event_t s_queue[QUEUE_LEN];
+static EXT_RAM_BSS_ATTR papp_input_event_t s_queue[QUEUE_LEN];
 static uint32_t s_q_head, s_q_tail;
 static bool s_board;                        /* board buttons merge into player 1 */
 static uint32_t s_board_buttons;
@@ -991,15 +991,6 @@ _Static_assert(BSP_BTN_A == PAPP_BTN_A && BSP_BTN_L1 == PAPP_BTN_L1 && BSP_BTN_S
                "BSP button bits must match PAPP_BTN_*");
 
 #define BOARD_POLL_MS 5
-
-/* A keyboard of the board's own (BSP_CAP_KEYBOARD): its reports go where a USB keyboard's do. A board without one
- * gets this default. */
-__attribute__((weak)) int bsp_keyboard_read(bool *present, uint8_t *mods, uint8_t keys[6])
-{
-    (void)mods; (void)keys;
-    *present = false;
-    return 0;
-}
 
 static void board_keyboard_poll(void)
 {

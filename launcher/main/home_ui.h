@@ -5,6 +5,7 @@
  */
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include "lvgl.h"
 
 #define APPS_DIR      "/sd/apps"
@@ -47,4 +48,13 @@ void ui_focus_drop(void);                                   /* nothing focused (
 
 void show_home(void);
 void home_launch(const char *path);                         /* starts the .papp from the home task */
+void home_launch_memory(const char *path, void *image, size_t image_len); /* takes ownership */
 bool home_show_dev(void);                                   /* Settings -> Show developer apps */
+int home_app_count(void);                                   /* apps found on the SD card and USB drives */
+bool home_after_error(void);                                /* this boot follows a crash, panic or watchdog */
+/* The text screen with its keyboard; done(text) on Enter, done(NULL) on cancel. done loads the next screen. */
+void ui_ask_text(const char *title, bool password, int max, void (*done)(const char *text));
+/* The "Date and time" screen; closed(saved) instead of going home. false: this board has none. */
+bool ui_clock_open(void (*closed)(bool saved));
+/* Downloads the newer launcher the last online check found, installs it and restarts (progress in a box) */
+void home_update_online(void);

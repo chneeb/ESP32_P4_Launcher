@@ -8,6 +8,7 @@ apps.json next to them. --publish uploads them to the "apps" release on GitHub.
     python apps/build_all.py                       # build the apps first
     python tools/make_apps_release.py [--out build/apps_release] [--publish]
     python tools/make_apps_release.py --keep-apps --publish   # CI: community/store.json/gamepads/gamenames only
+    python tools/make_apps_release.py --keep-apps --data --publish   # the same + the data packs rebuilt from SDcard/
 
 .github/workflows/store.yml runs the --keep-apps form on every push to main that changes community/,
 apps/store.json, SDcard/config/gamepads.txt or SDcard/roms/neogeo/gamenames.txt, so a merged community PR reaches the Store by itself.
@@ -26,7 +27,9 @@ apps.json:
    "gamepads": {"url", "size", "sha256"},
    "gamenames": {"url", "size", "sha256"},
    "codecs": {"h264": {"url", "size", "sha256", "version"}},
-   "community": [{the app fields, plus "author", "license", "source"}]}
+   "community": [{the app fields, plus "author", "license", "source"}],
+   "data": [{"id", "name", "version", "app", "folder", "check", "url", "size", "sha256", "unpacked",
+             "description"}]}
 category and description: the Store's (launcher 0.26+), from apps/store.json for the project's
 apps and from app.json for community ones (category optional there). category is emulators,
 games, tools, productivity or education.
@@ -39,9 +42,17 @@ replaces /sd/roms/neogeo/gamenames.txt with it, on cards that have that folder.
 codecs: the CODC modules (build/codecs/<name>/<name>.papp, built by apps/codecs/<name>/build.py), uploaded
 as codec_<name>.papp. An app with "needs": ["h264"] (apps/store.json, or a community app.json) gets them
 installed with it in /sd/launcher/codecs (launcher 0.37.1+); reading the catalogue updates copies already there.
-community: the apps under community/ (shared without source, checked by tools/community.py),
-in the "Community" folder. Their files are uploaded as c_<dir>.papp and c_<dir>.png, or the
-app's own url is used. Launchers before 0.25 ignore this list.
+community: the apps under community/ (shared without source, checked by tools/community.py).
+Their files are uploaded as c_<dir>.papp and c_<dir>.png, or the
+app's own url is used. Launchers before 0.25 ignore this list. A community app goes into its category's
+folder (Games, Emulators, Education, Tools: CATEGORY_FOLDER), else into "Community".
+data: free game data packs (DATA below, from SDcard/), uploaded as data_<name>.zip: the launcher (0.50+) unpacks
+one into <volume>/<folder> (files already there are kept) and counts it installed when <folder>/<check> exists.
+The zips are made the same way every time (sorted, fixed dates), so an unchanged pack keeps its checksum.
+Older launchers ignore this list. --keep-apps keeps the published packs (--data: rebuilds them).
+
+apps.json is written without spaces: launchers 0.23 - 0.41.0 read at most 64 KB of it (the indented form
+reached 65,492 bytes with 91 apps). A publish over 64 KB is refused.
 """
 import argparse
 import hashlib
@@ -52,6 +63,7 @@ import struct
 import subprocess
 import sys
 import urllib.request
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = "giltal/ESP32_P4_Launcher"
@@ -63,17 +75,41 @@ GAMENAMES = os.path.join(ROOT, "SDcard", "roms", "neogeo", "gamenames.txt")
 PADS = os.path.join(ROOT, "SDcard", "config", "pads")   # controller pictures (tools/make_pad_pictures.py)
 STORE = os.path.join(ROOT, "apps", "store.json")
 CATEGORIES = ("emulators", "games", "tools", "productivity", "education")
-FOLDERS = {"emu.": "Emulators", "game.": "Games", "edu.": "Education"}   # by app id prefix; others: main page
+FOLDERS = {"emu.": "Emulators", "game.": "Games", "edu.": "Education",
+           "tool.files": "Tools"}   # app id prefixes and exact ids; others: main page
 FOLDER_ICONS = {"Emulators": "folder_emulators.png", "Games": "folder_games.png",
-                "Community": "folder_community.png", "Education": "folder_education.png"}
+                "Community": "folder_community.png", "Education": "folder_education.png",
+                "Tools": "folder_tools.png"}
 COMMUNITY_FOLDER = "Community"
+# A community app installs into the folder of its category, like the project's apps of that kind;
+# no category (or a directory name taken there) = the Community folder
+CATEGORY_FOLDER = {"games": "Games", "emulators": "Emulators", "education": "Education", "tools": "Tools"}
 PAPP_MAGIC = 0x32504150          # "PAP2"
 MANIFEST_MAGIC = 0x464E414D      # "MANF"
 MF_HIDDEN = 1 << 1
 CODECS = ("h264",)               # build/codecs/<name>/<name>.papp; the test modules (dummy) stay out
+# Free game data: shareware / freeware that may be shared (SDcard/.gitignore). src = a folder in SDcard/,
+# packed with its files relative to it; folder = where it goes on the card; bump version when the files change
+DATA = [
+    dict(id="data.doom1", name="Doom shareware episode", version="1.0.0", app="game.doom", src="roms/doom",
+         folder="roms/doom", files=["doom1.wad"], check="doom1.wad",
+         description="Knee-Deep in the Dead, the free first episode of Doom (doom1.wad)."),
+    dict(id="data.quake1", name="Quake shareware episode", version="1.0.0", app="game.quake", src="roms/quake",
+         folder="roms/quake", files=["id1/pak0.pak"], check="id1/pak0.pak",
+         description="Dimension of the Doomed, the free first episode of Quake (id1/pak0.pak)."),
+    dict(id="data.tyrian21", name="Tyrian 2.1 game data", version="1.0.0", app="game.opentyrian", src="Tyrian",
+         folder="tyrian", files=None, check="data/tyrian1.lvl",
+         description="Tyrian 2.1, released as freeware by its authors: the game OpenTyrian plays."),
+    dict(id="data.gngeo", name="Neo Geo emulator data", version="1.0.0", app="emu.neogeo", src="roms/neogeo",
+         folder="roms/neogeo", files=["gngeo_data.zip"], check="gngeo_data.zip",
+         description="gngeo_data.zip, which the Neo Geo emulator needs. The neogeo.zip BIOS is still your own."),
+]
+SDCARD = os.path.join(ROOT, "SDcard")
+OLD_LAUNCHER_MAX = 64 * 1024    # CATALOGUE_MAX of launchers 0.23 - 0.41.0
+
 # What the catalogue is made of besides the built apps: these must match origin/main when publishing
 SYNCED = ["community", "apps/store.json", "SDcard/config/gamepads.txt", "SDcard/roms/neogeo/gamenames.txt",
-          "SDcard/config/pads"]
+          "SDcard/config/pads", "SDcard/roms/doom", "SDcard/roms/quake", "SDcard/Tyrian", "SDcard/roms/neogeo"]
 
 
 def check_git_sync():
@@ -92,8 +128,9 @@ def check_git_sync():
     return problems
 
 
-def check_live(catalogue):
-    """Nothing in the published catalogue may disappear or go back to an older version."""
+def check_live(catalogue, withdrawn=()):
+    """Nothing in the published catalogue may disappear (except the withdrawn ids: "store": false in
+    apps/store.json) or go back to an older version."""
     try:
         with urllib.request.urlopen(BASE + "apps.json", timeout=30) as r:
             live = json.load(r)
@@ -102,16 +139,41 @@ def check_live(catalogue):
         return []
     ver = lambda v: tuple(int(x) for x in (v.split(".") + ["0", "0"])[:3] if x.isdigit())
     problems = []
-    for key in ("apps", "community", "codecs"):
+    for key in ("apps", "community", "codecs", "data"):
         as_list = lambda c: [dict(id=k, **v) for k, v in c.items()] if key == "codecs" else c
         mine = {a["id"]: a["version"] for a in as_list(catalogue.get(key, {} if key == "codecs" else []))}
         for a in as_list(live.get(key, {} if key == "codecs" else [])):
-            if a["id"] not in mine:
+            if a["id"] not in mine and a["id"] in withdrawn:
+                print(f"note: {a['id']} leaves the Store (\"store\": false in apps/store.json)")
+            elif a["id"] not in mine:
                 problems.append(f"{a['id']} {a['version']} is published but would be removed")
             elif ver(mine[a["id"]]) < ver(a["version"]):
                 problems.append(f"{a['id']} would go back from {a['version']} to {mine[a['id']]} "
                                 f"(rebuild it: python apps/build_all.py)")
     return problems
+
+
+def make_data_zip(d, out):
+    """The pack's zip at out (same bytes every time: sorted, fixed dates); returns its unpacked size."""
+    src = os.path.join(SDCARD, d["src"])
+    names = d["files"]
+    if names is None:                               # the whole folder
+        names = sorted(os.path.relpath(os.path.join(dp, f), src).replace(os.sep, "/")
+                       for dp, _, fs in os.walk(src) for f in fs if f != ".gitkeep")
+    total = 0
+    with zipfile.ZipFile(out, "w") as z:
+        for n in names:
+            path = os.path.join(src, n)
+            info = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            # already compressed: stored
+            info.compress_type = zipfile.ZIP_STORED if n.endswith(".zip") else zipfile.ZIP_DEFLATED
+            data = open(path, "rb").read()
+            z.writestr(info, data, compresslevel=9)
+            total += len(data)
+    if d["check"] not in names:
+        raise SystemExit(f"{d['id']}: its check file {d['check']} is not in the pack")
+    return total
 
 
 def manifest(path):
@@ -145,6 +207,8 @@ def main():
     ap.add_argument("--keep-apps", action="store_true", help="take the project's apps from the published "
                     "catalogue instead of build/apps (nothing built, their files not uploaded again); "
                     "community apps, store.json descriptions, gamepads.txt and gamenames.txt are refreshed. For CI")
+    ap.add_argument("--data", action="store_true", help="with --keep-apps: build the data packs from SDcard/ "
+                    "instead of keeping the published ones")
     args = ap.parse_args()
     base = args.base if args.base.endswith("/") else args.base + "/"
     os.makedirs(args.out, exist_ok=True)
@@ -182,6 +246,8 @@ def main():
         folders = {k: v for k, v in live.get("folders", {}).items() if k != COMMUNITY_FOLDER}
         codecs = live.get("codecs", {})
         for entry in live.get("apps", []):
+            if store.get(entry["id"], {}).get("store") is False:
+                continue                            # taken out of the Store
             info = store_info(entry["id"])
             entry["category"], entry["description"] = info["category"], info["description"]
             entry.pop("needs", None)
@@ -212,7 +278,7 @@ def main():
         if not m:
             print(f"skip {name}: no manifest")
             continue
-        if m["flags"] & MF_HIDDEN:
+        if m["flags"] & MF_HIDDEN or store.get(m["id"], {}).get("store") is False:
             continue
         folder = next((f for p, f in FOLDERS.items() if m["id"].startswith(p)), "")
         entry = dict(id=m["id"], name=m["name"], version=m["version"], folder=folder, dir=name,
@@ -269,6 +335,9 @@ def main():
             entry["source"] = meta["source"]
         if meta.get("category"):
             entry["category"] = meta["category"]
+        folder_of = CATEGORY_FOLDER.get(meta.get("category", ""))
+        if folder_of and not any(a["folder"] == folder_of and a["dir"] == app["dir"] for a in apps):
+            entry["folder"] = folder_of
         if needs_of(app["id"], meta):
             entry["needs"] = needs_of(app["id"], meta)
         if app.get("path"):
@@ -283,14 +352,32 @@ def main():
         files.append(asset)
         entry["icon"] = base + asset
         community.append(entry)
-        add_folder_icon(COMMUNITY_FOLDER)
-        print(f"{app['name']:16s} {app['version']:8s} community, by {entry['author']}")
+        add_folder_icon(entry["folder"])
+        print(f"{app['name']:16s} {app['version']:8s} community, by {entry['author']}, folder {entry['folder']}")
+
+    data = []
+    if args.keep_apps and not args.data:
+        data = live.get("data", [])
+        for d in data:
+            print(f"data {d['id']:16s} {d['version']:8s} (as published)")
+    else:
+        for d in DATA:
+            asset = "data_" + d["id"].split(".", 1)[1] + ".zip"
+            out = os.path.join(args.out, asset)
+            unpacked = make_data_zip(d, out)
+            files.append(asset)
+            data.append(dict(id=d["id"], name=d["name"], version=d["version"], app=d["app"], folder=d["folder"],
+                             check=d["check"], url=base + asset, size=os.path.getsize(out), sha256=sha256(out),
+                             unpacked=unpacked, description=d["description"]))
+            print(f"data {d['id']:16s} {d['version']:8s} {os.path.getsize(out):,} bytes, {unpacked:,} unpacked")
 
     catalogue = dict(format=1, folders=folders, apps=apps)
     if codecs:
         catalogue["codecs"] = codecs
     if community:
         catalogue["community"] = community
+    if data:
+        catalogue["data"] = data
     if os.path.isfile(GAMEPADS):
         shutil.copyfile(GAMEPADS, os.path.join(args.out, "gamepads.txt"))
         files.append("gamepads.txt")
@@ -320,15 +407,20 @@ def main():
             catalogue["pads"] = pads_map
             print(f"pads: {len(pads_map)} picture files")
     with open(os.path.join(args.out, "apps.json"), "w") as f:
-        json.dump(catalogue, f, indent=1)
+        json.dump(catalogue, f, separators=(",", ":"))   # no spaces: see OLD_LAUNCHER_MAX
     files.append("apps.json")
-    print(f"{len(apps)} apps and {len(community)} community apps in {args.out}")
+    size = os.path.getsize(os.path.join(args.out, "apps.json"))
+    print(f"{len(apps)} apps and {len(community)} community apps in {args.out}, apps.json {size:,} bytes")
+    if size > OLD_LAUNCHER_MAX:
+        print(f"warning: apps.json is over {OLD_LAUNCHER_MAX:,} bytes: launchers 0.23 - 0.41.0 can't read it")
 
     paths = [os.path.join(args.out, n) for n in files]
     if not args.publish:
         print(f"\npublish with: python tools/make_apps_release.py --publish")
         return
-    problems = check_git_sync() + check_live(catalogue)
+    problems = check_git_sync() + check_live(catalogue, {k for k, v in store.items() if isinstance(v, dict) and v.get("store") is False})
+    if size > OLD_LAUNCHER_MAX:
+        problems.append(f"apps.json is {size:,} bytes: launchers 0.23 - 0.41.0 read at most {OLD_LAUNCHER_MAX:,}")
     if problems:
         print("\nnot published, the catalogue is out of sync:\n- " + "\n- ".join(problems))
         if not args.force:

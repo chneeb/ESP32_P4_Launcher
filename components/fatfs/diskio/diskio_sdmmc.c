@@ -10,6 +10,7 @@
 #include "sdmmc_cmd.h"
 #include "sd_protocol_defs.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_compiler.h"
 #include <inttypes.h>
 #include "freertos/FreeRTOS.h"
@@ -246,6 +247,30 @@ static DRESULT ff_sdmmc_ioctl (BYTE pdrv, BYTE cmd, void* buff)
     return RES_ERROR;
 }
 
+/* launcher: raw sector I/O for the USB SD mode (components/lx_usbd/lx_msc.c), FatFS unmounted, card
+ * still registered here: the same recovery and single-block writes as FatFS's transfers (the v3.2 7"
+ * card times out on 4-bit writes; without the fallback the PC's copy stopped after 4 KB). */
+static int ff_sdmmc_pdrv_of(const sdmmc_card_t *card)
+{
+    for (int i = 0; i < FF_VOLUMES; i++)
+        if (card && s_cards[i] == card) return i;
+    return -1;
+}
+
+esp_err_t ff_sdmmc_card_read(sdmmc_card_t *card, void *buf, size_t sector, size_t count)
+{
+    int p = ff_sdmmc_pdrv_of(card);
+    if (p < 0) return ESP_ERR_INVALID_STATE;
+    return ff_sdmmc_read((BYTE)p, buf, (DWORD)sector, (UINT)count) == RES_OK ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t ff_sdmmc_card_write(sdmmc_card_t *card, const void *buf, size_t sector, size_t count)
+{
+    int p = ff_sdmmc_pdrv_of(card);
+    if (p < 0) return ESP_ERR_INVALID_STATE;
+    return ff_sdmmc_write((BYTE)p, buf, (DWORD)sector, (UINT)count) == RES_OK ? ESP_OK : ESP_FAIL;
+}
+
 void ff_sdmmc_set_disk_status_check(BYTE pdrv, bool enable)
 {
     s_disk_status_check_en[pdrv] = enable;
@@ -262,6 +287,18 @@ void ff_diskio_register_sdmmc(BYTE pdrv, sdmmc_card_t* card)
     };
     s_cards[pdrv] = card;
     s_disk_status_check_en[pdrv] = false;
+    /* launcher: FatFS hands over buffers that are not cache-line aligned (its sector window, an app's
+     * buffer). IDF then allocates an internal DMA bounce buffer for each transfer, which failed with
+     * ESP_ERR_NO_MEM during Wi-Fi downloads (esp_hosted's receive pool takes internal RAM): the write
+     * was lost. The P4 does SD DMA from PSRAM, so one fixed PSRAM buffer instead (kept across remounts;
+     * FatFS's volume lock lets one transfer use it at a time). */
+    if (card && !card->host.dma_aligned_buffer && !(card->host.flags & SDMMC_HOST_FLAG_SPI)) {
+        static void *s_bounce;
+        if (!s_bounce) s_bounce = heap_caps_aligned_alloc(128, 16 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        if (!s_bounce) s_bounce = heap_caps_aligned_alloc(128, 16 * 1024, MALLOC_CAP_SPIRAM);
+        card->host.dma_aligned_buffer = s_bounce;
+        if (!s_bounce) ESP_LOGW(TAG, "no PSRAM bounce buffer: IDF allocates one per transfer");
+    }
     ff_diskio_register(pdrv, &sdmmc_impl);
 }
 

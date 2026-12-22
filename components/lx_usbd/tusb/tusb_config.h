@@ -1,4 +1,4 @@
-/* TinyUSB for the launcher's USB device port (lx_usbd): one HID interface on the ESP32-P4's full-speed OTG
+/* TinyUSB for the launcher's USB device port (lx_usbd): HID or MSC interface on the ESP32-P4's full-speed OTG
  * controller (TinyUSB's port 0), in device mode. */
 #pragma once
 #define CFG_TUSB_OS              OPT_OS_FREERTOS
@@ -11,7 +11,8 @@
 #define CFG_TUD_HID              1
 #define CFG_TUD_HID_EP_BUFSIZE   16
 #define CFG_TUD_CDC              0
-#define CFG_TUD_MSC              0
+#define CFG_TUD_MSC              1
+#define CFG_TUD_MSC_EP_BUFSIZE   4096
 #define CFG_TUD_MIDI             0
 #define CFG_TUD_VENDOR           0
 #define CFG_TUD_AUDIO            0

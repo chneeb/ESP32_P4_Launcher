@@ -907,8 +907,10 @@ esp_err_t lx_input_usb_start(void)
 #endif
     s_connect_q = xQueueCreate(8, sizeof(hid_host_device_handle_t));
     s_restart_q = xQueueCreate(8, sizeof(hid_host_device_handle_t));
-    /* USB host events (also a Bluetooth dongle's): above lwIP (18), a Wi-Fi download must not hold them up */
-    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_host", 4096, xTaskGetCurrentTaskHandle(), 19, NULL, 0) != pdPASS)
+    /* USB host events (also a Bluetooth dongle's): above lwIP (18), a Wi-Fi download must not hold them up.
+     * Core 1, with the USB interrupt (usb_host_install allocates it on this task's core): apps run their main
+     * loop on core 0, and a pad's reports cost time there (an XInput pad: ~8 % of core 0 on the v1.x 7") */
+    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_host", 4096, xTaskGetCurrentTaskHandle(), 19, NULL, 1) != pdPASS)
         return ESP_ERR_NO_MEM;
     uint32_t err = ESP_ERR_TIMEOUT;
     xTaskNotifyWait(0, 0, &err, pdMS_TO_TICKS(3000));

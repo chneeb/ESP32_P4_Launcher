@@ -21,7 +21,9 @@ static const char *TAG = "bsp";
 static bsp_info_t s_info = {
     .id        = "waveshare_p4_35",
     .name      = "Waveshare ESP32-P4 3.5\" 480x320",
-    .caps      = BSP_CAP_USB_HOST,      /* USB OTG port; the rest is set at init */
+    /* USB OTG port; the rest is set at init. The C6 keeps Waveshare's 1.4 firmware, never tried with Bluetooth:
+     * in a family image (Bluedroid built in) Bluetooth runs only on a USB dongle */
+    .caps      = BSP_CAP_USB_HOST | BSP_CAP_C6_NO_BT,
     .display_w = BOARD_VIRT_W,          /* virtual screen, scaled onto the 480x320 panel */
     .display_h = BOARD_VIRT_H,
     .display_rot = 0,                   /* the panel is set to scan in landscape */
@@ -151,4 +153,21 @@ esp_err_t bsp_sdcard_unmount(void)
 uint64_t bsp_app_gpio_mask(void)
 {
     return BIT64(2) | BIT64(3) | BIT64(4) | BIT64(5) | BIT64(30) | BIT64(31) | BIT64(32) | BIT64(33) | BIT64(46) | BIT64(47) | BIT64(48) | BIT64(51) | BIT64(52);
+}
+
+/* The C6 on SDIO (esp_hosted), the P4 Function EV board's pins, deeper queues */
+const bsp_c6_sdio_t *bsp_c6_sdio(void)
+{
+    static const bsp_c6_sdio_t c6 = {
+        .slot = 1, .width = 4,
+        .clk = 18, .cmd = 19, .d0 = 14, .d1 = 15, .d2 = 16, .d3 = 17,
+        .reset = 54, .clock_khz = 40000, .queue = 20,
+    };
+    return &c6;
+}
+
+/* Brownout detector level (bsp.h): IDF's default */
+int bsp_brownout_level(void)
+{
+    return 7;
 }

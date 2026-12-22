@@ -75,6 +75,10 @@ size_t papp_mem_free_size(uint32_t caps);
 void  *papp_code_alloc(size_t size);
 void   papp_code_free(void *code);
 int    papp_code_sync(void *code, size_t size);
+/* L2 cache autoload over a PSRAM range (slot 0..PAPP_MEM_AUTOLOAD_SLOTS-1; size 0 = off; addr NULL =
+ * all of the PSRAM): a miss there also fetches the following lines. Helps data read in order, hurts
+ * scattered reads: measure. Off again when the app ends. PAPP_E_UNSUPPORTED before launcher 0.50 (MEM v4). */
+int    papp_mem_cache_autoload(int slot, const void *addr, size_t size);
 
 /* ── Files (also reachable through stdio when linking libc) ─────────────── */
 const papp_if_fs_t *papp_fs(void);   /* NULL if the launcher has no FS */
@@ -128,6 +132,17 @@ void                 papp_audio_pause(papp_audio_stream_t *s, bool pause);
 void                 papp_audio_set_gain(papp_audio_stream_t *s, int percent);
 void                 papp_audio_clear(papp_audio_stream_t *s);
 void                 papp_audio_stats(papp_audio_stream_t *s, papp_audio_stats_t *out);
+
+/* Optional mono signed-16-bit microphone capture for this app session. */
+const papp_if_micr_t *papp_micr(void);
+bool                  papp_mic_available(void);
+/* sample_rate() is a cheap board/default rate hint (0 if unknown). `sample_rate` from open
+ * is authoritative because USB may fail and the service can fall back to a board microphone. */
+uint32_t              papp_mic_sample_rate(void);
+papp_mic_stream_t    *papp_mic_open(int gain_db, uint32_t *sample_rate);
+size_t                papp_mic_read(papp_mic_stream_t *s, int16_t *mono, size_t frames,
+                                    uint32_t timeout_ms);
+void                  papp_mic_close(papp_mic_stream_t *s);
 
 /* ── Input ──────────────────────────────────────────────────────────────────
  * Poll state (papp_input_gamepad: standard layout, PAPP_BTN_*) or drain
@@ -247,6 +262,8 @@ int  papp_ui_wifi(void);
  * offers it), PAPP_E_ARG, PAPP_E_UNSUPPORTED (an older launcher).
  *   papp_ui_open_app("emu.nes", "/sd/roms/nes/game.nes"); */
 int  papp_ui_open_app(const char *target, const char *arg);
+/* Open another app, then relaunch this app with return_arg when it exits normally. */
+int  papp_ui_open_app_return(const char *target, const char *arg, const char *return_arg);
 /* Exit to the launcher's Store, on the page of app_id ("emu.gbc"), e.g. to
  * install a missing app. Does not return on success; PAPP_E_ARG,
  * PAPP_E_UNSUPPORTED (an older launcher). */
@@ -324,6 +341,17 @@ const papp_if_cam_t *papp_cam(void);
  *       int n = en->recv(&rx, b, sizeof(b), 1000);           // n bytes from rx.mac
  *   } */
 const papp_if_espn_t *papp_espn(void);
+/* Effective Wi-Fi networking policy for this run, not association status or radio power.
+ * The getter returns 1 (Wi-Fi enabled), 0 (Wi-Fi disabled), or a negative PAPP_E_*.
+ * The setter overrides Settings for this run and returns PAPP_E_OK or an error.
+ * The Launcher restores the user's preference at teardown. No NVS mode write.
+ * Stop an active ESPN session before changing the setting. Older launchers can
+ * return PAPP_E_UNSUPPORTED. ESP-NOW remains available with Wi-Fi disabled. */
+int papp_wifi_is_enabled(void);
+int papp_wifi_set_enabled(bool enabled);
+/* Legacy ESPN v2 names: inverse of the Wi-Fi helpers; kept for compatibility. */
+int papp_espn_get_only(void);
+int papp_espn_set_only(bool enabled);
 typedef void (*papp_irq_fn_t)(void *arg, const papp_irq_event_t *ev);
 papp_thread_t *papp_irq_thread(papp_irq_t *h, papp_irq_fn_t fn, void *arg, uint8_t prio);
 

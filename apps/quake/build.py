@@ -13,7 +13,8 @@ SRCS = {'quake/winquake': ['chase.c', 'cmd.c', 'common.c', 'console.c', 'crc.c',
 GLUE = ['papp_main.c', 'papp_vid.c', 'papp_snd.c', 'papp_input.c', 'papp_sys.c', 'papp_rg_stubs.c', 'papp_syscalls.c']
 FAST = '-DIRAM_ATTR=__attribute__((section(".fast.text")))'     # hot paths to internal SRAM
 
+# -DV1_PIPE_SYNC: the core-1 worker presents synchronously (v1_pipe.c); the async present was 0.5-0.8 fps slower here
 srcs = [os.path.join(HERE, d, f) for d, files in SRCS.items() for f in files] + [os.path.join(HERE, f) for f in GLUE]
 v1build.build('quake', srcs, includes=[os.path.join(HERE, i) for i in ['compat', 'quake/winquake', 'quake/esp32quake', 'quake']],
-              defines=['-DESP32_QUAKE=1', '-DESP_PLATFORM=1', '-DCONFIG_IDF_TARGET_ESP32P4=1', '-DCONFIG_IDF_TARGET_ARCH_RISCV=1', '-fcommon'] + [FAST, "-O3"], menu_button='0', volume_button='0',
-              rename_main=False, extra_ldflags=['-Wl,--allow-multiple-definition'], icon_dir=HERE, title='Quake')
+              defines=['-DESP32_QUAKE=1', '-DESP_PLATFORM=1', '-DCONFIG_IDF_TARGET_ESP32P4=1', '-DCONFIG_IDF_TARGET_ARCH_RISCV=1', '-fcommon'] + [FAST, "-O3", "-fsingle-precision-constant", "-DV1_PIPE_SYNC"], menu_button='0', volume_button='0',
+              rename_main=False, extra_ldflags=['-Wl,--allow-multiple-definition'], icon_dir=HERE, title='Quake', perf=True)

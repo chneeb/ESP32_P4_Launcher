@@ -15,6 +15,7 @@
  */
 #include "lx_usbd.h"
 #include "lx_devlink.h"
+#include "lx_msc.h"
 
 #include <string.h>
 #include "esp_log.h"
@@ -47,6 +48,11 @@ typedef struct {
 static uint8_t s_report_desc[REPORT_DESC_MAX];
 static uint16_t s_report_desc_len;
 static uint8_t s_config[TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN];
+static const uint8_t s_msc_config[] = {
+    TUD_CONFIG_DESCRIPTOR(1, 1, 0, TUD_CONFIG_DESC_LEN + TUD_MSC_DESC_LEN, 0, 100),
+    TUD_MSC_DESCRIPTOR(0, 0, 0x01, 0x81, 64),
+};
+static bool s_msc_running;
 static char s_manufacturer[32], s_product[32], s_serial[13];
 static uint8_t s_boot_id;
 static volatile uint8_t s_leds;
@@ -182,6 +188,7 @@ static int hidd_start(const papp_hidd_cfg_t *cfg)
     (void)cfg;
     return PAPP_E_UNSUPPORTED;
 #else
+    if (s_msc_running) return PAPP_E_UNSUPPORTED;
     if (!cfg || !cfg->report_desc || !cfg->report_desc_len || cfg->report_desc_len > REPORT_DESC_MAX) return PAPP_E_ARG;
     if (s_running) hidd_stop();
     memcpy(s_report_desc, cfg->report_desc, cfg->report_desc_len);
@@ -284,10 +291,82 @@ void lx_usbd_end_run(void)
     if (s_running) hidd_stop();
 }
 
+/* Isolated native boot: no DevLink task or PAPP is started. */
+esp_err_t lx_usbd_msc_start(sdmmc_card_t *card)
+{
+    if (s_running || s_msc_running) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = lx_msc_prepare(card);
+    if (err != ESP_OK) return err;
+    usb_phy_config_t phy = {
+        .controller = USB_PHY_CTRL_OTG, .target = USB_PHY_TARGET_INT,
+        .otg_mode = USB_OTG_MODE_DEVICE, .otg_speed = USB_PHY_SPEED_FULL,
+    };
+    err = usb_new_phy(&phy, &s_phy);
+    if (err != ESP_OK) { lx_msc_release(); return err; }
+
+    snprintf(s_manufacturer, sizeof(s_manufacturer), "P4 Launcher");
+    snprintf(s_product, sizeof(s_product), "SD Card");
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_BASE);
+    snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    s_device.idVendor = 0x303A;
+    s_device.idProduct = 0x82F1; /* provisional development PID; maintainer to review */
+    s_msc_running = true;
+    s_dirty = DIRTY_MAGIC;
+    phy_to_otg();
+    tusb_rhport_init_t init = { .role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL };
+    if (!tusb_init(RHPORT, &init)) {
+        usb_del_phy(s_phy);
+        s_phy = NULL;
+        restore_on_shutdown();
+        s_msc_running = false;
+        lx_msc_release();
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+void lx_usbd_msc_poll(void)
+{
+    if (s_msc_running) {
+        tud_task_ext(1, false);
+        if (!tud_mounted()) lx_msc_host_disconnected();
+    }
+}
+
+bool lx_usbd_msc_connected(void) { return s_msc_running && tud_mounted(); }
+bool lx_usbd_msc_ejected(void) { return lx_msc_ejected(); }
+bool lx_usbd_msc_activity(uint32_t *generation, bool *failed)
+{
+    return lx_msc_activity(generation, failed);
+}
+
+void lx_usbd_msc_stop(void)
+{
+    if (!s_msc_running) return;
+    tud_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(20));
+    tusb_deinit(RHPORT);
+    usb_del_phy(s_phy);
+    s_phy = NULL;
+    restore_on_shutdown();
+    s_msc_running = false;
+    lx_msc_release();
+}
+
 /* ── TinyUSB's callbacks ── */
 
+/* Handle unmount even if another mount is processed in the same poll.
+ * Never confuse a disconnect or reset with an explicit host eject. */
+void tud_umount_cb(void)
+{
+    if (s_msc_running) lx_msc_host_disconnected();
+}
+
+
 const uint8_t *tud_descriptor_device_cb(void) { return (const uint8_t *)&s_device; }
-const uint8_t *tud_descriptor_configuration_cb(uint8_t index) { (void)index; return s_config; }
+const uint8_t *tud_descriptor_configuration_cb(uint8_t index) { (void)index; return s_msc_running ? s_msc_config : s_config; }
 const uint8_t *tud_hid_descriptor_report_cb(uint8_t itf) { (void)itf; return s_report_desc; }
 
 const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid)

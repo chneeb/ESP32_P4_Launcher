@@ -6,24 +6,32 @@ The launcher is a permanent firmware that stays in flash. Applications are `.pap
 Pick one and it is loaded into PSRAM, relocated, linked to the launcher's services and started.
 There's no reflashing, no reboot and no flash wear. When it exits, every resource it used is reclaimed.
 
-22 applications run this way today, including NES through Game Boy Advance and Neo Geo emulators, Doom, Quake,
-Duke Nukem 3D and OpenTyrian, plus Clock and Files.
+The Store on the board has **91 apps** today, installed over Wi-Fi with one tap:
 
-The same launcher runs on more than one board, and the same `.papp` files and SD card work on all of them:
-today the Guition ESP32-P4 4.3" (800×480), the Guition JC1060P470C 7" (1024×600) and the
-M5Stack Tab5 (1280×720).
+- **21 emulators,** from Atari 2600, NES and Game Boy up to SNES, Genesis, Neo Geo, Game Boy Advance (with a
+  RISC-V JIT), Commodore 64, WonderSwan, Neo Geo Pocket and Arduboy
+- **Games:** Doom, Quake, Duke Nukem 3D, Descent, OpenTyrian, and community games such as Quake II, OpenLara
+  (Tomb Raider), Red Alert, Wargus and a set of 3D games on the project's own e3d engine
+- **Tools:** a web browser (NetSurf, with JavaScript), Media Player (MP4/H.264, MP3, AAC), Camera, Files,
+  Clock, Calculator, a text editor, an Internet Archive client, an SSH terminal and more
+- **Education:** 11 apps that show what the chip can do, from a Mandelbrot race between cores to a synth,
+  a physics playground, LVGL widgets and Bluetooth, Wi-Fi and ESP-NOW remotes
+
+The same launcher runs on six boards from Guition, M5Stack, Waveshare and Elecrow, from 3.5" to 7", and the same
+`.papp` files and SD card work on all of them.
 
 **Try it without installing anything:** flash your board from the browser with Espressif's ESP Tool page,
-copy the `SDcard` folder to a card and get the apps from the Store, see [Getting started](#getting-started).
+put in an empty SD card, and the setup takes you through Wi-Fi and the apps you want, see
+[Getting started](#getting-started).
 
-![Home screen: the Emulators folder on the 7-inch board](docs/images/home.png)
+![The Games folder on the 7-inch board](docs/images/games.png)
 
 | Launcher version | App ABI | Toolchain | Boards |
 |---|---|---|---|
-| 0.33.0 | 2.0-preview | ESP-IDF v5.5.6 | Guition ESP32-P4 4.3" (480×800; chip v1.x, or v3.x with its own image), Guition JC1060P470C 7" (1024×600; chip v1.x, or v3.x with the 2026 panel and its own image), M5Stack Tab5 (720×1280), Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 (320×480, contributed), Elecrow All-in-one Starter Kit for ESP32-P4 (1024×600, not tested yet: [docs/PORT_ELECROW_AIO.md](docs/PORT_ELECROW_AIO.md)). Which boards qualify: [docs/BOARD_SUPPORT.md](docs/BOARD_SUPPORT.md) |
+| 0.51.1 | 2.0-preview | ESP-IDF v5.5.6 | Guition ESP32-P4 4.3" and JC1060P470C 7" (chip v1.x or v3.x), M5Stack Tab5, Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 and -7B, Elecrow All-in-one Starter Kit. Details: [Hardware](#hardware); which boards qualify: [docs/BOARD_SUPPORT.md](docs/BOARD_SUPPORT.md) |
 
 > **Status: active development.** The ABI is a preview and may still change. Everything below describes
-> what exists in the code today; the plan for what comes next is in [docs/WORKPLAN.md](docs/WORKPLAN.md).
+> what exists in the code today. What could come next is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Contents
 
@@ -49,24 +57,30 @@ copy the `SDcard` folder to a card and get the apps from the Store, see [Getting
 ## Screens
 
 All of these are real screenshots, taken from the running board with `papp_dev.py shot`. The 1024×600
-ones come from the 7" board, the 800×480 ones from the 4.3" board.
+ones come from the 7" board (launcher 0.51), the 800×480 ones from the 4.3" board.
 
 | | |
 |---|---|
-| ![Home screen with folders](docs/images/folders.png) | ![Games folder](docs/images/games.png) |
-| **Home screen:** the Store, folders with their own icons, clock, SD card and settings | **Games folder:** Doom, Duke Nukem 3D, OpenTyrian and Quake |
-| ![Store](docs/images/store.png) | ![An app in the Store](docs/images/community.png) |
-| **Store:** apps by category, with Get, Update and Installed | **An app's page:** install, update, open or remove it |
-| ![Settings](docs/images/settings.png) | ![Date and time](docs/images/date_time.png) |
-| **Settings:** volume, brightness, developer apps, controller mapping, Wi-Fi, update and system information | **Date and time:** on boards with a real-time clock, the home screen clock opens it |
-| ![Paused](docs/images/pause_menu.png) | ![Content browser](docs/images/browser.png) |
-| **HOME** pauses any game under the launcher's menu | **Content browser:** All, Favorites and Recent tabs, with live search. Every emulator gets it from the launcher |
-| ![Game menu](docs/images/game_menu.png) | ![Volume overlay](docs/images/volume.png) |
-| **Game menu,** the same in every emulator, over the running game | **Volume overlay,** drawn by the launcher for any app |
-| ![Doom](docs/images/doom.png) | ![Quake](docs/images/quake.png) |
-| **Doom** | **Quake** |
-| ![Duke Nukem 3D](docs/images/duke3d.png) | ![Wi-Fi](docs/images/wifi.png) |
-| **Duke Nukem 3D** | **Wi-Fi and time zone,** through the ESP32-C6, with the Wi-Fi file manager |
+| ![Home screen](docs/images/home.png) | ![Education folder](docs/images/folders.png) |
+| **Home screen:** the Store, folders, apps, clock, SD card, settings and a status bar (CPU, free memory, temperature, pads, Wi-Fi) | **A folder:** the Education apps |
+| ![Store](docs/images/store.png) | ![Store, Education category](docs/images/community.png) |
+| **Store:** 91 apps by category, search, Update all, game data packs | **A category:** community apps show their author |
+| ![An app in the Store](docs/images/store_app.png) | ![Setup, apps step](docs/images/setup_apps.png) |
+| **An app's page:** launch, reinstall, open its folder or remove it | **First-start setup:** pick the groups of apps to download |
+| ![Settings](docs/images/settings.png) | ![Wi-Fi](docs/images/wifi.png) |
+| **Settings:** USB SD, unmount, shut down, volume, brightness, start at boot, controllers, Wi-Fi, Bluetooth, update | **Wi-Fi and time:** networks, Wi-Fi on/off, time zone, network DevLink and the Wi-Fi file manager |
+| ![Map controller](docs/images/map_controller.png) | ![Content browser](docs/images/browser.png) |
+| **Map controller,** with a picture of the pad | **Content browser:** All, Favorites and Recent, search, saves marked. Every emulator gets it from the launcher |
+| ![Game menu](docs/images/game_menu.png) | ![Paused](docs/images/pause_menu.png) |
+| **Game menu,** the same in every emulator, over the running game | **HOME** pauses any game under the launcher's menu |
+| ![NetSurf](docs/images/netsurf.png) | ![Space Karting](docs/images/space_karting.png) |
+| **NetSurf,** a web browser with JavaScript | **Space Karting,** a community game on the e3d engine |
+| ![Mandelbrot Race](docs/images/mandelbrot.png) | ![LVGL Demo](docs/images/lvgl_demo.png) |
+| **Mandelbrot Race:** one core against two, internal RAM and fixed point | **LVGL Demo:** an app with its own LVGL, touch and pad |
+| ![Physics Playground](docs/images/physics.png) | ![Quake](docs/images/quake.png) |
+| **Physics Playground,** balls drawn by the PPA | **Quake** |
+| ![Doom](docs/images/doom.png) | ![Duke Nukem 3D](docs/images/duke3d.png) |
+| **Doom** | **Duke Nukem 3D** |
 
 ## The PAPP concept
 
@@ -101,7 +115,7 @@ Think of a `.papp` as a **DLL with a `main()`**:
 ┌──────────────────────────────────────────────────────────────┐
 │  PAPP apps (.papp on SD)   emulators · games · your code     │
 │  app code + SDK runtime (crt0, libc glue, interface stubs)   │
-├──────────  ABI: SYS MEM FS DISP AUDI INPT THRD UI NET BLE  ──┤
+├──  ABI: SYS MEM FS DISP AUDI INPT THRD UI NET BLE CODC ...  ─┤
 │  Launcher core (board-agnostic ESP-IDF app in flash)         │
 │  loader · App Manager · compositor · audio mixer ·           │
 │  input manager · content browser · DevLink · home screen     │
@@ -120,106 +134,126 @@ Store, with diagrams. GitHub shows HTML as source, so download the file and open
 
 ## What's included
 
-**Launcher**
+**Home screen and apps**
 
-- LVGL home screen with app icons, folders (with their own icons), clock, SD status and settings, laid out
-  for the board's screen size
-- App search: finds an app in any folder by a part of its name, from the home screen's search field or by
-  typing on a USB keyboard; a red dot on the Settings gear when a launcher update is waiting
-- Start an app at boot (Settings → At boot, chosen with the app search): touch and hold the screen
-  while it says "Starting ..." (or press any button or key) to choose between the launcher and the app
-- SD card bus shown on the home screen ("SD Card (4-bit)"); a card whose 4-bit transfers time out (a bad
-  contact on D1-D3) moves to 1-bit and keeps working, shown in orange
-- Apps can ask for the chip revision (`papp_chip_rev`), so SIMD code picks the right encoding: v1.x and v3.x
-  chips encode the P4's PIE instructions differently. The e3d 3D games use it: one .papp, SIMD on both
-- Apps can list folders, rename and delete them (FS v2), get hardware random bytes, talk to USB devices on the
-  host port (USBH), act as a USB keyboard or mouse on the board's USB-C (HIDD), and pair over BLE with bonds
-  kept on the SD card
-- Bluetooth speaker or headphones (Settings → Speaker) through a USB Bluetooth dongle (Bluetooth 4.0 or newer,
-  e.g. CSR8510; Realtek dongles not yet): the launcher's and the apps' sound plays there instead of the board's
-  speaker, with the usual Bluetooth delay (about 0.2 s). The board's Wi-Fi chip (C6) has only Bluetooth LE, which
-  carries no audio. With a dongle plugged in, BLE apps use it too
-- Bluetooth gamepads on the same dongle (Settings → Speaker): DualShock 4, DualSense, Switch Pro and BLE pads,
-  remembered and reconnected, together with the speaker. An old Bluetooth 2.x/3.0 dongle runs Classic pads only;
-  a counterfeit CSR8510 runs a speaker or a pad well, not both
-- Guition 7" with the 2026 "New Panel" (label "V2" on the back) on a v1.x chip: the 7" image recognises the
-  panel at start-up
-- Apps can use the board's free header pins and hardware timers, with their interrupts on the core they choose
-  (IRQ): each event handled in an app thread, or by the app's own code inside the interrupt (about 3 µs from
-  the edge)
-- M5Stack Tab5: the battery charges and shows in the status bar, the clip-on Tab5 Keyboard works as a launcher
-  keyboard, and Settings → Update offers the Wi-Fi chip's 2.12.13 firmware (needed for BLE on a C6 that an
-  Arduino updater moved to 2.x)
-- More than one board from one source tree: each board is a package under `boards/`, and apps never change
-- Compositor: an app draws a surface of any size, and the launcher scales and rotates it with the PPA, tear-free
-- Audio engine: up to 8 streams at any rate from 4 to 192 kHz, resampled and mixed
-- Input manager: USB HID gamepads and keyboards for up to 4 players, board buttons and touch
-- Content browser with folders, Favorites, Recent, search, and per-ROM Run/Resume/Restart/Delete save
-- DevLink: a serial or authenticated Wi-Fi protocol to upload, run, log, screenshot, inject input and read crash reports
-- Self-update from the SD card or from GitHub Releases (Settings → Update), with automatic rollback if a new
-  version doesn't start. Each board only ever installs its own launcher. It also updates the Wi-Fi chip
-  (ESP32-C6) firmware to the version the launcher is built for, from the release or from `/sd/update/c6.bin`
-- Store: the first tile on the home screen. Apps by category (Emulators, Games, Tools, Productivity, Education,
-  Community, Installed), each with its icon, description and version; installs, updates and removes them over
-  Wi-Fi (downloads checked with SHA-256), and the tile counts the updates waiting
-- Controllers: USB HID pads are read from their own report descriptor, Xbox 360-style (XInput) pads and receivers such as 8BitDo's work too, and any pad can be remapped in Settings
-- Wi-Fi and network time through the on-board ESP32-C6; the network is saved on the SD card (`config/wifi.txt`)
-- Real-time clock on boards that have one: the time survives power-off, and the home screen clock opens a
-  date and time setup
-- Battery level in the system bar, on boards that measure it
-- Wi-Fi file manager: a web page for the SD card, started from the Wi-Fi screen and protected by a PIN
+- LVGL home screen laid out for the board's screen: app icons, folders with their own icons (Games, Emulators,
+  Education, Tools, Community), clock, SD card panel and a status bar
+- App search: finds an app in any folder by part of its name, from the search field or by typing on a USB keyboard
+- First-start setup: storage, time zone, network, clock, launcher update, then the groups of apps to download
+  (Settings → Run setup goes through it again)
+- Start an app at boot (Settings → At boot): touch and hold the screen, or press any button or key, while it says
+  "Starting ..." to choose between the launcher and the app. Skipped after a crash
+- Store: the first tile. 91 apps by category with icons, descriptions and versions, search, **Update all**, free
+  game data packs, community apps marked with their author. Downloads are checked with SHA-256; the tile counts the
+  updates waiting. Apps can hand off to another app or to their own Store page
+- Crash reports: after an app's panic or watchdog reset, the next start writes
+  `/sd/crash_reports/<app>_crash_NNN.txt` with the free memory and the crash address in the app's own terms
+- Show FPS (HOME menu): any app's frames per second, drawn by the launcher
+
+**Games and emulators**
+
+- Content browser for every emulator: folders, All, Favorites and Recent, search, Run, Resume, Restart and
+  Delete save per game; full game names for Neo Geo sets
+- Zipped ROMs: `Zelda.zip` shows up in the NES list and is unpacked when the game starts
+- The same launcher-drawn game menu in every emulator (Resume, Save, Load, Restart, Delete save, Volume, Exit);
+  HOME, or Select + Start for 1 s, pauses any app for volume, a screenshot or quitting
 - Screenshots: Select + Y saves a BMP to `/sd/screenshots`
-- Game menu: every emulator has the same launcher-drawn menu (Resume, Save, Load, Restart, Delete save,
-  Volume, Exit), and HOME pauses any game for volume, a screenshot or quitting
 
-**Applications** (all built from this repository)
+**Controllers and input**
 
-| App | Source | App | Source |
-|---|---|---|---|
-| NES | nofrendo | Genesis / Mega Drive | gwenesis |
-| Game Boy, Game Boy Color | gnuboy | SNES | snes9x (no SuperFX) |
-| Master System, Game Gear, ColecoVision | smsplus | Neo Geo | gngeo |
-| PC Engine | huexpress | Atari Lynx | handy |
-| Atari 2600 | stella | Atari 7800 | prosystem |
-| Atari 800 / XL / 5200 | atari800 | ZX Spectrum | spectemu |
-| Doom | prboom | Quake | WinQuake |
-| Duke Nukem 3D | Chocolate Duke3D | OpenTyrian | OpenTyrian |
-| Game Boy Advance | gpSP ([RISC-V JIT](https://github.com/midworld/gpsp)) | | |
-| Clock (clock, alarms, stopwatch, timer, world clock) | This project | Files (browse, preview, delete) | This project |
+- USB HID pads and keyboards for up to 4 players, through a hub too; Xbox 360 (XInput) and Xbox One / Series (GIP)
+  pads over USB; flight sticks, throttles, wheels with force feedback (Logitech G25 and similar), mice
+- Bluetooth pads through a USB Bluetooth dongle: DualShock 4, DualSense, Switch Pro and BLE pads, remembered and
+  reconnected
+- Map controller in Settings, with a picture of the pad; mappings are text on the card, and a shared database
+  arrives with the Store
+- Board buttons, touch, and the Tab5's clip-on keyboard
 
-The test apps (`hello`, `gfx_demo`, `audio_test`, `input_test`, `thread_test`, `fast_bench`, `browse_test`,
-`libc_test`) are hidden unless you turn on **Settings → Show developer apps**.
+**Sound, picture and media**
+
+- Compositor: an app draws a surface of any size; the launcher scales and rotates it with the PPA, tear-free,
+  while the app draws its next frame
+- Audio engine: up to 8 streams at any rate from 4 to 192 kHz, resampled and mixed
+- Bluetooth speaker or headphones through a USB dongle: the launcher's and the apps' sound plays there
+- Decoders for apps: MP3, AAC, H.264 (a codec module the Store installs), hardware JPEG; MP4/MOV/M4A demuxer
+- Camera on boards that have one (Tab5, Elecrow): photos and MP4 video with sound
+- Microphone capture, from the board or a USB microphone
+
+**Network and connectivity**
+
+- Wi-Fi and network time through the board's ESP32-C6; Wi-Fi can be switched off from Settings or by an app.
+  The network is saved on the SD card, so it moves with the card
+- Ethernet on boards with a socket (Guition 7" RJ45 version, Elecrow)
+- ESP-NOW between boards, through the launcher's own C6 firmware
+- Bluetooth LE for apps, with pairing; Bluetooth Classic and LE through a USB dongle
+- Wi-Fi file manager: a web page for the SD card, protected by a PIN
+- USB SD: the board restarts as a USB drive on its USB-C port, to copy files from a PC; a status light shows when
+  the PC is writing
+- USB drives (up to 4): browse them, install apps there, update the launcher from them
+- The board's USB-C as an app's own USB keyboard or mouse
+
+**System**
+
+- Self-update from the SD card, a USB drive or GitHub Releases (Settings → Update), with automatic rollback if a new
+  version doesn't start; it also updates the Wi-Fi chip's firmware. Each board only installs its own launcher
+- Unmount SD and Shut down in Settings; battery level and charging on boards that measure them; real-time clock on
+  boards that have one
+- A card whose 4-bit transfers fail (a bad contact) moves to 1-bit and keeps working, shown in orange
+- Apps can use the board's free header pins and hardware timers, with their interrupts on the core they choose
+- DevLink: a USB or PIN-protected network protocol to upload, run, log, screenshot, inject input and read crash
+  reports from a PC
+
+**Applications**
+
+Everything below installs from the Store. The project's own apps are built from this repository; community apps
+come from their authors as `.papp` files ([Sharing your app](#sharing-your-app)).
+
+| Category | Apps |
+|---|---|
+| Emulators | NES (nofrendo), Game Boy and Color (gnuboy), Game Boy Advance (gpSP with a [RISC-V JIT](https://github.com/midworld/gpsp)), SNES (snes9x), Genesis (gwenesis), Master System, Game Gear and ColecoVision (smsplus), PC Engine (huexpress), Neo Geo (gngeo), Neo Geo Pocket, WonderSwan, Atari 2600 (stella), 7800 (prosystem), 800/XL/5200 (atari800), Lynx (handy), ZX Spectrum, Commodore 64, Game & Watch, Arduboy |
+| Games | Doom (prboom), Quake (WinQuake), Duke Nukem 3D (Chocolate Duke3D), Descent (ChocolateDescent), OpenTyrian, AZIP (Z-machine text adventures) |
+| Tools | NetSurf web browser, Media Player, Camera, Files, Clock, Calculator, muEdit, Internet Archive, Speedtest |
+| Productivity | EPUB Reader |
+| Education | BLE Remote, Wi-Fi Remote, ESP-NOW Remote, Game of Life, LVGL Demo, Mandelbrot Race, Physics Playground, Sensor Dashboard, Sprite Demo, Synth, Touch Paint |
+| Community (43) | Quake II, OpenLara, Red Alert, Tiberian Dawn, Wargus, War1gus, Stargus, Wolfenstein 3D, Spear of Destiny, Another World, ScummVM (AGI and SCI), Arcade, Scratch, Tulip CC, Radio 3D, Weather, MicroSSH, P4 Silicon Dream, e3d games (Space Karting, Shardwall, Skyrift, Voidmarch, ...) and more |
+
+The test apps (`hello`, `gfx_demo`, `audio_test`, `input_test`, `irq_test`, ...) are hidden unless you turn on
+**Settings → Developer apps**.
 
 ## Hardware
 
-Three boards are supported and tested before each release; community boards follow below. All run the same apps
-from the same SD card. Which boards can be added, and how: [docs/BOARD_SUPPORT.md](docs/BOARD_SUPPORT.md).
+Every board runs the same apps from the same SD card. Supported boards are tested before each release; community
+boards are tested by their owners. Which boards can be added, and how: [docs/BOARD_SUPPORT.md](docs/BOARD_SUPPORT.md).
 
-| Part | Guition ESP32-P4 4.3" | Guition JC1060P470C 7" | M5Stack Tab5 |
-|---|---|---|---|
-| Board id (`-DLX_BOARD=`) | `guition_p4_43` (default) | `guition_p4_7` | `m5stack_tab5` |
-| SoC | ESP32-P4, dual RISC-V at 360 MHz, chip revision v1.x (v3.x: board id `guition_p4_43_v3`) | same (v3.x: `guition_p4_7_v3`, 400 MHz) | same |
-| Memory | 32 MB hex PSRAM at 200 MHz, 16 MB flash | same | same |
-| Display | 480×800 ST7701 MIPI-DSI, used in landscape as 800×480 | 1024×600 JD9165 MIPI-DSI, landscape (the 2026 "New Panel" on v3.x boards and some v1.x ones: recognised at start-up) | 720×1280 MIPI-DSI (ILI9881C, ST7123 or ST7121, detected at start), used in landscape as 1280×720 |
-| Touch | GT911 capacitive | GT911 capacitive | GT911, or the touch built into the ST7123 / ST7121 panel |
-| Radio | ESP32-C6 over SDIO (Wi-Fi; BLE firmware present) | same, newer C6 firmware | ESP32-C6 over SDIO, M5Stack's C6 firmware |
-| Audio | ES8311 codec at a fixed 48 kHz | ES8311 codec at 48 kHz, NS4150 speaker amplifier | ES8388 codec at 48 kHz |
-| Clock | from the network or the PC after each power-on | RX8025T real-time clock | RX8130 real-time clock |
-| Storage | microSD | microSD | microSD |
-| Input | USB host for gamepads and keyboards, optional GPIO button pad, battery pin | USB host for gamepads and keyboards | USB host for gamepads and keyboards |
+| Board | Board id | Screen | Chip | Level |
+|---|---|---|---|---|
+| Guition ESP32-P4 4.3" | `guition_p4_43`, `guition_p4_43_v3` | 480×800 ST7701, used as 800×480 | v1.x or v3.x | supported |
+| Guition JC1060P470C 7" | `guition_p4_7`, `guition_p4_7_v3` | 1024×600 JD9165 (also the 2026 "New Panel"), RJ45 Ethernet on some versions | v1.x or v3.x | supported |
+| M5Stack Tab5 | `m5stack_tab5` | 720×1280, used as 1280×720; camera, battery, IMU, clip-on keyboard | v1.x | supported |
+| Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 | `waveshare_p4_35` | 320×480 | v3.x | community |
+| Waveshare ESP32-P4-WIFI6-Touch-LCD-7B | `waveshare_p4_7b` | 1024×600 EK79007 | v1.x | community, not tested by us ([docs](docs/PORT_WAVESHARE_7B.md)) |
+| Elecrow All-in-one Starter Kit for ESP32-P4 | `elecrow_p4_aio` | 1024×600 EK79007; camera, Ethernet | v1.x | community, not tested yet ([docs](docs/PORT_ELECROW_AIO.md)) |
 
-Community boards, tested by their owners: the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 (`waveshare_p4_35`), the
-Elecrow All-in-one Starter Kit for ESP32-P4 (`elecrow_p4_aio`, not tested yet: [docs/PORT_ELECROW_AIO.md](docs/PORT_ELECROW_AIO.md)),
-and the Waveshare ESP32-P4-WIFI6-Touch-LCD-7B (`waveshare_p4_7b`, not tested by us: [docs/PORT_WAVESHARE_7B.md](docs/PORT_WAVESHARE_7B.md)).
+All of them have an ESP32-P4 (two RISC-V cores at 360 MHz, 400 MHz on v3.x chips), 32 MB PSRAM, 16 MB flash, a
+MIPI-DSI touch screen, a microSD slot, a USB host port, sound, and an ESP32-C6 for Wi-Fi (and Bluetooth LE).
 
-Retired: the Waveshare ESP32-P4 Module dev kit with a Raspberry Pi Touch Display (V1) or a compatible one
-(`waveshare_p4_rpi_dsi`). A dev kit takes many DSI panels and one image can't know which is connected, so 0.30.0
-is its last release image. Its source stays as an example port: [docs/PORT_WAVESHARE_P4.md](docs/PORT_WAVESHARE_P4.md).
+**One image per chip family.** Since 0.48 a release builds one launcher per family and gives each board a copy
+with its name in it; the launcher picks the board's drivers when it starts:
+
+| Family | Boards |
+|---|---|
+| `p4v1_sdio` (chip v1.x, C6 over SDIO) | Guition 4.3", Guition 7", M5Stack Tab5, Waveshare 7B |
+| `p4v3_sdio` (chip v3.x, C6 over SDIO) | Guition 4.3" v3, Guition 7" v3, Waveshare 3.5" |
+| `elecrow_p4_aio` (C6 over SPI) | Elecrow All-in-one |
+
+Retired: the Waveshare ESP32-P4 Module dev kit with a Raspberry Pi Touch Display (`waveshare_p4_rpi_dsi`). A dev
+kit takes many DSI panels and one image can't know which is connected, so 0.30.0 is its last release image. Its
+source stays as an example port: [docs/PORT_WAVESHARE_P4.md](docs/PORT_WAVESHARE_P4.md).
 
 ## Getting started
 
-To use the launcher you only need to flash it once, from a web browser, and prepare an SD card. Building from
-source is optional.
+To use the launcher you only need to flash it once, from a web browser, and put in an SD card. The first start
+sets up the card and downloads the apps you pick. Building from source is optional.
 
 ### 1. Flash the launcher from your browser
 
@@ -250,8 +284,26 @@ have) and a USB cable for the board's USB-Serial-JTAG port.
 5. Click **Program** and wait for the log to finish.
 6. Press RESET on the board, or unplug and reconnect it. The home screen appears.
 
-Then [prepare an SD card](#preparing-the-sd-card): copy the `SDcard` folder of this repository to an empty
-FAT32 or exFAT card (exFAT: launcher 0.29.4 and later), connect to Wi-Fi in Settings and install apps from the Store (step 4 below).
+Then put in an SD card (FAT32 or exFAT; exFAT: launcher 0.29.4 and later) or a USB drive and restart: the
+[setup](#first-start-setup) opens by itself. Older launchers have no setup: copy the `SDcard` folder of this
+repository to the card instead, see [Preparing the SD card](#preparing-the-sd-card).
+
+#### First start: setup
+
+Launcher 0.50 and later start a setup when the card (or USB drive) has no apps on it yet:
+
+1. **Storage:** with an SD card and a USB drive both in, pick where the apps go. The folders are made there
+   (`apps`, `config`, `roms/<system>` for each emulator...).
+2. **Time zone**, then **Network:** pick your Wi-Fi and type its password (a cable on boards with Ethernet needs
+   nothing). No network? Skip it, and run the setup again later.
+3. **Clock:** set from the internet, or by hand.
+4. **Launcher update:** offered when a newer launcher is out; the board restarts and the setup goes on.
+5. **Apps:** tick the groups you want (tools, emulators, games, free game data, education, community apps) and
+   **Install**. The list shows what each group holds and its size.
+
+Touch, a gamepad (D-pad, A, B) or a USB keyboard work on every screen. **Skip setup** on the first screen leaves
+everything as it is. Settings → **Run setup** goes through it again any time; it only adds folders and apps that
+are missing.
 
 The same in a terminal, if you have esptool:
 
@@ -288,19 +340,22 @@ the Elecrow AIO uses the CH340 UART bridge (`--transport auto` detects it, e.g. 
 
 ```powershell
 cd launcher
-idf.py -p COM9 build flash                                                    # Guition 4.3" (default board)
-idf.py -B build_guition_p4_43_v3 -DLX_BOARD=guition_p4_43_v3 -p COMx build flash  # Guition 4.3" with a v3.x chip
-idf.py -B build_guition_p4_7 -DLX_BOARD=guition_p4_7 -p COM10 build flash     # Guition 7"
-idf.py -B build_guition_p4_7_v3 -DLX_BOARD=guition_p4_7_v3 -p COMx build flash    # Guition 7" with a v3.x chip
-idf.py -B build_m5stack_tab5 -DLX_BOARD=m5stack_tab5 -p COM15 build flash     # M5Stack Tab5
-idf.py -B build_waveshare_p4_rpi_dsi -DLX_BOARD=waveshare_p4_rpi_dsi -p COMxx build flash   # Waveshare + RPi display (retired, example port)
+idf.py -B build_p4v1_sdio -DLX_BOARD=p4v1_sdio build        # chip v1.x: Guition 4.3" and 7", Tab5, Waveshare 7B
+idf.py -B build_p4v3_sdio -DLX_BOARD=p4v3_sdio build        # chip v3.x: Guition 4.3" v3 and 7" v3, Waveshare 3.5"
+idf.py -B build_elecrow_p4_aio -DLX_BOARD=elecrow_p4_aio build
 cd ..
+python tools/board_image.py launcher/build_p4v1_sdio/launcher_p4v1_sdio.bin guition_p4_7 launcher_g7.bin
+python -m esptool --chip esp32p4 -p COM10 write_flash 0x20000 launcher_g7.bin
 ```
 
-Each board builds in its own folder. The boards use different versions of the ESP32-C6 driver, so when you
-switch to the other board, add `reconfigure` once: `idf.py -B <folder> -DLX_BOARD=<id> reconfigure build`.
-The boards with a v3.x chip have their own board ids, `guition_p4_43_v3` and `guition_p4_7_v3` (same board code,
-built for v3 silicon; the 7" one also sets up the 2026 panel and runs the C6 link at 10 MHz).
+A family image runs the board its name says, so `tools/board_image.py` writes your board's id into a copy (and
+redoes its checksums); flash it at `0x20000`, the first launcher slot. A board that updated itself may be running
+from the second slot (`papp_dev.py info` shows `slot`): copy the image to `/sd/update/launcher.bin` instead and
+restart. One board can also be built alone, which is quicker while porting:
+`idf.py -B build_guition_p4_7 -DLX_BOARD=guition_p4_7 -p COM10 build flash`.
+
+Each family or board builds in its own folder. They share `managed_components`, so when you switch, add
+`reconfigure` once: `idf.py -B <folder> -DLX_BOARD=<id> reconfigure build`.
 
 > On Windows, `papp_dev.py` needs the same COM port, so close any serial monitor first. The AIO's
 > CH340 carries DevLink and UART0 console output; while DevLink is connected, logs are framed so
@@ -322,8 +377,9 @@ Output goes to `build/apps/<name>/<name>.papp`, next to the `.elf` and `.map`.
 
 ### 4. Install an app
 
-Without building anything: connect to Wi-Fi in Settings, open the **Store** (the first tile on the home
-screen) and choose **Install all**. Every published app downloads into its folder (Emulators, Games). Or pick
+Without building anything: the [setup](#first-start-setup) installs the groups you pick. Later, open the
+**Store** (the first tile on the home screen) and choose **Install all** (it says **Update all** first while updates wait). Every published app downloads into its
+folder (Emulators, Games, Education, Tools). Or pick
 apps one at a time: open one and choose **Install**. Then add ROMs and game data, see
 [Preparing the SD card](#preparing-the-sd-card).
 
@@ -340,8 +396,10 @@ hand too, under Installed, and can remove any of them.
 
 ### 5. Update the launcher later
 
-Settings → Update downloads the newest GitHub release for this board, or copy a newly built launcher image
-(`launcher.bin` for the 4.3", `launcher_<board id>.bin` for the others) to `/sd/update/launcher.bin` and restart.
+Settings → Update downloads the newest GitHub release for this board, or copy a launcher image to
+`/sd/update/launcher.bin` (or `/usb/update/launcher.bin` on a USB drive) and restart: one you built and named
+for the board with `tools/board_image.py`, or your board's from a release (`lx_g43.bin` 4.3", `lx_g43v3.bin` 4.3" v3, `lx_g7.bin` 7",
+`lx_g7v3.bin` 7" v3, `lx_tab5.bin` Tab5, `lx_w35.bin` Waveshare 3.5", `lx_w7b.bin` Waveshare 7B, `lx_eaio.bin` Elecrow; releases up to 0.47.1 named them like the built ones).
 The home screen offers the update, and a board refuses another board's image. A new version has to run for 10 seconds to be kept. If it crashes first, the board returns
 to the previous version and says so.
 
@@ -377,8 +435,9 @@ A folder can have its own icon: put an `icon.png` (best 88x88) in its directory,
 
 ## Preparing the SD card
 
-The [`SDcard`](SDcard) folder is a ready start: copy its contents to the root of an empty FAT32 or exFAT card, then on
-Wi-Fi open the **Store** and choose **Install all**. It already holds the freely shareable game data: Tyrian 2.1
+With launcher 0.50 and later the [setup](#first-start-setup) makes the folders and downloads the free game data,
+so this is optional. The [`SDcard`](SDcard) folder is the same start by hand: copy its contents to the root of an
+empty FAT32 or exFAT card, then on Wi-Fi open the **Store** and choose **Install all**. It already holds the freely shareable game data: Tyrian 2.1
 (freeware), the Doom and Quake shareware episodes and gngeo's data file. It also has the controller database and
 an empty folder for each system's ROMs. Its [README](SDcard/README.md) explains each folder.
 
@@ -425,6 +484,10 @@ Doom's `prboom.wad` is built into the app; you don't need to copy it.
 | Neo Geo | `/sd/roms/neogeo` | Doom | `/sd/roms/doom/doom.wad` |
 | Quake | `/sd/roms/quake/id1/pak0.pak` | Duke Nukem 3D | `/sd/roms/duke3d/duke3d.grp` |
 | OpenTyrian | `/sd/tyrian/data` | Game Boy Advance | `/sd/roms/gba` |
+| Commodore 64 | `/sd/roms/c64` | WonderSwan | `/sd/roms/ws` |
+| Neo Geo Pocket | `/sd/roms/ngp` | Game & Watch | `/sd/roms/gw` |
+| Arduboy | `/sd/roms/arduboy` | Descent | `/sd/roms/descent` |
+| AZIP (text adventures) | `/sd/roms/azip` | | |
 
 ## Controls
 
@@ -609,8 +672,9 @@ PAPP_FAST_BSS  static uint16_t line[320];
 ## Sharing your app
 
 You can share an app you built without sharing its source: send the `.papp` in a pull request. Once it is
-merged, it appears in the **Store** under **Community** (and under its category) with your name, and installs into the Community
-folder on the home screen (there from launcher 0.25.1 on, empty until you install one). Updates reach users the same way as the project's apps.
+merged, it appears in the **Store** under **Community** (and under its category) with your name, and installs into
+its category's folder on the home screen (Games, Emulators, Education or Tools; the Community folder without a
+category). An app already installed is updated where it is. Updates reach users the same way as the project's apps.
 
 ![The Store's Community category](docs/images/community.png)
 
@@ -668,22 +732,23 @@ Include only `papp/papp.h`. The full API, with examples, is in
 | Interface | Version | What it gives you | Example calls |
 |---|---|---|---|
 | `SYS` | 5 | Logging, time, local time, UTC time, exit, board id, chip revision (v4: picks SIMD code, PIE on v1.x chips, xespv on v3.x), hardware random bytes (v5, also `getentropy`) | `papp_log`, `papp_time_us`, `papp_utc_time`, `papp_exit`, `papp_chip_rev`, `papp_random` |
-| `MEM` | 3 | Tracked allocation from PSRAM, internal or DMA memory; executable code memory for JITs (v2); the slow LP SRAM (v3) | `papp_alloc`, `papp_free`, `papp_code_alloc` |
-| `FS` | 2 | Files, also reachable through stdio with `--libc`; `stat`, `rename`, `rmdir` and folder listing (v2: `opendir`/`readdir`) | `papp_fs()`, `stat`, `opendir` |
+| `MEM` | 4 | Tracked allocation from PSRAM, internal or DMA memory; executable code memory for JITs (v2); the slow LP SRAM (v3); cache autoload over PSRAM ranges (v4) | `papp_alloc`, `papp_free`, `papp_code_alloc` |
+| `FS` | 3 | Files, also reachable through stdio with `--libc`; `stat`, `rename`, `rmdir` and folder listing (v2: `opendir`/`readdir`); free and total space (v3). Zipped ROMs open as if unpacked | `papp_fs()`, `stat`, `opendir` |
 | `DISP` | 5 | Surfaces, scaling, tear-free present, zero-copy present, touch, PPA blits and fills (v4), YUV video frames scaled by the PPA (v5) | `papp_disp_surface_create`, `papp_disp_present`, `papp_disp_blit`, `papp_disp_blit_yuv` |
 | `AUDI` | 1 | Push audio streams at any rate, mixed by the launcher | `papp_audio_open`, `papp_audio_write` |
+| `MICR` | 1 | Microphone capture, from the board or a USB microphone, at the rate it really runs | `papp_micr()` |
 | `INPT` | 6 | Gamepads, keyboard, events, analog inputs, whether a keyboard is attached (v3); joysticks, motion and rumble (v4); wheel range and force feedback (v5); mouse (v6) | `papp_input_gamepad`, `papp_input_poll_event`, `papp_input_rumble`, `papp_input_force`, `papp_input_mouse` |
 | `THRD` | 1 | Up to 16 threads, plus mutexes, semaphores and queues | `papp_thread_create`, `papp_queue_send` |
 | `UI` | 5 | Content browser, message box, menu, volume overlay, Wi-Fi picker; hand-off to another app or to its Store page (v5) | `papp_ui_pick_file`, `papp_ui_menu`, `papp_ui_wifi`, `papp_ui_open_app`, `papp_ui_open_store` |
 | `NET` | 1 | Wi-Fi, sockets, TLS, HTTP(S) | `papp_net()` |
 | `BLE` | 2 | Bluetooth LE central and peripheral; pairing with bonds kept on the SD card, encrypted characteristics, descriptors (v2) | `papp_ble()` |
-| `USBH` | 2 | Raw USB host access: control, bulk and interrupt transfers to devices the launcher's pad drivers don't hold; claiming single endpoints (v2) | `papp_usbh()` |
+| `USBH` | 3 | Raw USB host access: control, bulk and interrupt transfers to devices the launcher's pad drivers don't hold; claiming single endpoints (v2); isochronous transfers (v3) | `papp_usbh()` |
 | `PWR` | 1 | Battery voltage, current and charge; pause charging (Tab5) | `papp_pwr()` |
 | `HIDD` | 1 | The board's USB-C as the app's own USB HID device (keyboard, mouse); DevLink is away meanwhile | `papp_hidd()` |
 | `IRQ` | 1 | The board's free header pins and hardware timers, with interrupts on the core you choose: handled in a thread, or by your own `PAPP_FAST` function inside the interrupt | `papp_irq()`, `papp_irq_thread` |
 | `CODC` | 2 | MP3 and AAC decoders, H.264 through a codec module on the SD card, hardware JPEG decode and encode; demuxer for MP4/MOV/M4A, MP3 and ADTS (v2) | `papp_codc()` |
 | `CAM` | 2 | Camera preview, JPEG photos, H.264 MP4 recording with the microphone; picture controls (v2). Boards with a camera | `papp_cam()` |
-| `ESPN` | 1 | ESP-NOW between boards, through a C6 running the launcher's own C6 firmware | `papp_espn()` |
+| `ESPN` | 2 | ESP-NOW between boards, through a C6 running the launcher's own C6 firmware; the scan-free ESP-NOW only mode (v2) | `papp_espn()` |
 
 Interfaces are versioned independently. New functions are only ever appended and the version bumped, and a
 breaking change gets a new id, so older apps keep working. Interfaces can be required or optional: when an
@@ -791,8 +856,10 @@ Touch can't be injected, so touch paths still need a person.
 
 ## Performance
 
-Measured on the reference board with launcher 0.11.0, and Neo Geo with 0.12.0. **FPS** means finished frames reaching the display per
-second of real time. Quake's figure comes from its own `timedemo demo1`.
+Emulators measured on the 4.3" board with launcher 0.11.0 (Neo Geo with 0.12.0); Quake and Duke Nukem 3D with
+their 1.0.2 versions (December 2026). **FPS** means finished frames reaching the display per second of real time.
+Quake's figure comes from its own `timedemo demo1`. A board with a v3.x chip runs at 400 MHz instead of 360;
+[docs/BENCHMARK_V1_V3.md](docs/BENCHMARK_V1_V3.md) compares the two.
 
 | App | Frames on screen | Audio underruns | Notes |
 |---|---|---|---|
@@ -804,9 +871,9 @@ second of real time. Quake's figure comes from its own `timedemo demo1`.
 | SNES | ~35 fps | 8 in 20 s | Emulates at 60, skips frames when drawing |
 | Neo Geo | ~32 fps | not measured | Metal Slug, about 11 s to load |
 | Game Boy Advance | 37–60 fps (game at 60) | low | Launcher 0.29.1, 7": Golden Sun, Super Mario World, Kirby 60; Zelda Minish Cap 53; Castlevania Aria 47; Mario Kart 37 drawn, skipping frames to keep the game and sound at full speed. Needs 0.29.1 for the JIT |
-| Duke Nukem 3D | ~41 fps in E1L1, 52 in menus | low | Software renderer |
+| Duke Nukem 3D | 59–60 fps | low | Software renderer, frames drawn on the second core: 60 on the 7" v3, 59 on the 7" v1 |
 | Doom | ~33 fps | 0 | Software renderer |
-| Quake | ~20 fps | 1 | `timedemo demo1`, software renderer |
+| Quake | 40–48 fps | low | `timedemo demo1`, software renderer, frames drawn on the second core: 48 on the 7" v3, 42 on the Tab5, 40 on the 7" v1 |
 
 Each present costs about 5 ms of PPA time (7 ms for GBA on the 7"); since launcher 0.29.1 the PPA works while the app runs its next frame.
 
@@ -835,53 +902,63 @@ the board qualifies and open an issue: [docs/BOARD_SUPPORT.md](docs/BOARD_SUPPOR
 ## Repository layout
 
 ```
-launcher/              ESP-IDF project: main.c + home.c (LVGL home screen)
-boards/<id>/           board packages: guition_p4_43 (4.3"), guition_p4_43_v3 (the 4.3" with a v3.x chip),
-                       guition_p4_7 (7"), guition_p4_7_v3 (the 7" with a v3.x chip and the 2026 panel), m5stack_tab5,
-                       waveshare_p4_35 (Waveshare 3.5" SPI, needs ESP-IDF >= 5.5.5), waveshare_p4_7b (Waveshare 7B),
-                       waveshare_p4_rpi_dsi (Waveshare dev kit + RPi DSI display)
+launcher/              ESP-IDF project: main.c, home.c (LVGL home screen), store.c (Store), setup.c (first start),
+                       usb_storage.c (USB SD), crash_report.c
+boards/<family>/       one image per chip family: p4v1_sdio, p4v3_sdio (members.txt = the boards it holds)
+boards/<id>/           board packages: guition_p4_43, guition_p4_43_v3, guition_p4_7, guition_p4_7_v3, m5stack_tab5,
+                       waveshare_p4_35, waveshare_p4_7b, elecrow_p4_aio, waveshare_p4_rpi_dsi (retired, example port)
 components/
-  bsp/                 BSP contract (bsp.h)
+  bsp/                 BSP contract (bsp.h) and the dispatch to the board picked at start-up
   papp_abi/            .papp format and interface definitions
-  lx_loader/           App Manager: loader, relocation, imports, services, teardown
+  lx_loader/           App Manager: loader, relocation, imports, services (SYS ... ESPN), Bluetooth, teardown
   lx_comp/             compositor (surfaces → PPA → panel)
   lx_audio/            audio engine
-  lx_input/            input manager, controller mappings (lx_padmap.c)
-  lx_ui/               content browser, menus, overlays
+  lx_input/            input manager: USB pads, XInput, GIP, wheels, mice, controller mappings
+  lx_ui/               content browser, menus, overlays, Wi-Fi picker
   lx_gfx/              software drawing and font for launcher screens
-  lx_devlink/          DevLink protocol
-  lx_common/           CRC32, launcher version
-  lx_net/              Wi-Fi, NTP and time zone through the ESP32-C6
-  lx_update/           self-update from the SD card and GitHub Releases
+  lx_devlink/          DevLink protocol, over USB and the network
+  lx_common/           CRC32, launcher version, zipped ROMs
+  lx_net/              Wi-Fi, NTP, time zone, ESP-NOW and the C6 firmware update
+  lx_update/           self-update, flash layout move, Store catalogue
+  lx_usbd/             USB device side: HID for apps, USB SD mass storage
+  lx_usbdisk/          USB drives
   lx_web/              Wi-Fi file manager
+  eth_ip101/           Ethernet
+  fatfs/               ESP-IDF's FatFS with exFAT, GPT and the 4-bit → 1-bit SD fallback
 papp-sdk/
   include/papp/        public API
-  runtime/             crt0, libc glue, interface stubs
+  runtime/             crt0, libc glue, interface stubs, TLSF heap
   ld/                  linker script
   tools/               papp_build.py, papp_pack.py
-apps/                  emulators, games and test apps
+apps/                  emulators, games, tools and test apps
+  education/           the Education apps (edu.*)
   common/odroid/       RetroESP32 compatibility layer
   common/v1compat/     PAPP v1 compatibility layer
   common/icons/        emulator and folder icons
 tools/papp_dev.py      DevLink host tool
+tools/board_image.py   a family image named for one board
 tools/build_c6_fw.py   Wi-Fi chip (ESP32-C6) firmware matching the launcher's esp_hosted
 tools/make_release.py  release files for Settings → Update, every board
 tools/make_apps_release.py  app catalogue, community apps and controller database for the Store
 tools/community.py     checks the community apps (the pull request check runs it)
+tools/perf_bench.py    benchmark on a board (CoreMark, memory, PPA, 3D)
 community/             apps shared without their source, one folder each
 SDcard/                starter card: shareable game data, controller database, ROM folders
-tests/host/            relocation test
+tests/host/            relocation, flash layout and pad parser tests
 tests/board/smoke.py   board regression run
-docs/                  design, plan, test checklist, porting guide
+docs/                  design, roadmap, test checklist, porting guide, plans per feature
 ```
 
 Further reading:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the design and its reasoning. Parts of it are the original
   proposal, so the code and `papp_abi.h` win where they differ.
-- [docs/WORKPLAN.md](docs/WORKPLAN.md): status and roadmap
+- [docs/ROADMAP.md](docs/ROADMAP.md): what could come next; [docs/WORKPLAN.md](docs/WORKPLAN.md): the history
 - [docs/TESTING.md](docs/TESTING.md): test checklist and results per app
 - [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md): adding a board
+- [docs/USB_DRIVES.md](docs/USB_DRIVES.md), [docs/USB_SD_STORAGE.md](docs/USB_SD_STORAGE.md),
+  [docs/ESPNOW.md](docs/ESPNOW.md), [docs/MEDIA_PLAN.md](docs/MEDIA_PLAN.md),
+  [docs/EDUCATION_PLAN.md](docs/EDUCATION_PLAN.md): single features
 
 ## Known limitations
 
@@ -890,12 +967,13 @@ Further reading:
   FAST region needs it. Teardown protects against leaks, not against a malicious app.
 - **The ABI is a preview,** and may change before 1.0.
 - **PPA scaling steps are 1/16,** so stretched output can leave a few pixels unused.
-- **Xbox One / Series pads work over USB only** (GIP protocol), not over Bluetooth. Non-Sony HID pads are only tested with sample descriptors.
+- **Bluetooth pads and speakers need a USB Bluetooth dongle:** the ESP32-C6 has Bluetooth LE only, which apps
+  can use, but no Classic Bluetooth. Xbox One / Series pads work over USB only.
+- **Wi-Fi pauses while an app runs,** unless the app uses the network or DevLink over the network is on.
 - **Battery percentage isn't calibrated** against a real discharge curve.
-- **Not done yet:** keyboard layouts, BLE controllers and the pull audio model.
+- **Not done yet:** keyboard layouts and the pull audio model.
 - **SNES:** no SuperFX games.
 - **Emulator menus:** the 2600 and Lynx draw theirs on a black background.
-- **Under observation:** the USB HID task aborted once during testing and hasn't recurred. The cause isn't known yet.
 
 ## Credits and licensing
 

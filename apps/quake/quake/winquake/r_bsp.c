@@ -452,7 +452,7 @@ void R_RecursiveWorldNode (mnode_t *node, int clipflags)
     mplane_t	*plane;
     msurface_t	*surf, **mark;
     mleaf_t		*pleaf;
-    double		d, dot;
+    float		d, dot;		// P4: float, its FPU has no double (was double)
 
     if (node->contents == CONTENTS_SOLID)
         return;		// solid

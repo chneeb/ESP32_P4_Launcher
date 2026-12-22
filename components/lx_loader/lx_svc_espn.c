@@ -299,6 +299,7 @@ static void unlock(void) { xSemaphoreGive(s_lock); }
 /* The radio for the run, the task, and whether the C6 can (asked once a run) */
 static int ready(void)
 {
+    if (lx_net_mode_pending()) return PAPP_E_LIMIT;
     int r = lx_svc_net_hold();
     if (r != PAPP_E_OK) return r;
     if (!setup()) return PAPP_E_NOMEM;
@@ -358,8 +359,16 @@ static int espn_start(uint8_t channel)
         }
         /* scanning / joining / joined: the station's channel stays (a channel change would break the join) */
         lx_net_state_t ns = lx_net_state();
-        uint8_t ch = ns == LX_NET_SCANNING || ns == LX_NET_CONNECTING || ns == LX_NET_CONNECTED ? 0 : channel;
+        bool only = lx_net_espnow_only();
+        uint8_t ch = !only && (ns == LX_NET_SCANNING || ns == LX_NET_CONNECTING || ns == LX_NET_CONNECTED) ? 0 : channel;
         r = run_job(job_start, &ch);
+        /* Older C6 firmware can return success even when set_channel failed.
+         * In the scan-free mode, don't report success on the wrong channel. */
+        if (r == PAPP_E_OK && only && ch && s_channel != ch) {
+            ESP_LOGW(TAG, "requested ESP-NOW channel %u, actual %u", ch, s_channel);
+            if (fresh) run_job(job_stop, NULL);
+            r = PAPP_E_IO;
+        }
         if (r == PAPP_E_OK && fresh) {          /* broadcast at the default rate (ESP-NOW's own is 1 Mbps) */
             uint8_t a[7];
             memcpy(a, BCAST, 6);
@@ -580,6 +589,35 @@ void lx_svc_espn_end_run(void)
     unlock();
 }
 
+static int espn_get_only(void)
+{
+    return lx_net_mode_pending() ? PAPP_E_LIMIT : (int)lx_net_espnow_only();
+}
+
+static int espn_set_only(bool enabled)
+{
+    SVC_ENTER();
+    lock();
+    int r = PAPP_E_OK;
+    if (lx_net_mode_pending()) r = PAPP_E_LIMIT;
+    else if (lx_net_espnow_only() != enabled) {
+        if (s_started) r = PAPP_E_LIMIT; /* caller must stop its session first */
+        else {
+            r = err_to_papp(lx_net_app_set_espnow_only(enabled));
+            if (r == PAPP_E_OK) {
+                int64_t deadline = esp_timer_get_time() + 30000000LL;
+                while (lx_net_mode_pending() && !lx_svc_exit_flag && esp_timer_get_time() < deadline)
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                if (lx_net_mode_pending()) r = lx_svc_exit_flag ? PAPP_E_EXIT : PAPP_E_TIMEOUT;
+                else r = err_to_papp(lx_net_mode_error());
+            }
+        }
+    }
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
 const papp_if_espn_t lx_if_espn = {
     .hdr = { PAPP_IF_ESPN, PAPP_IF_ESPN_VER, sizeof(papp_if_espn_t) },
     .info     = espn_info,
@@ -593,4 +631,6 @@ const papp_if_espn_t lx_if_espn = {
     .sent     = espn_sent,
     .stats    = espn_stats,
     .set_rate = espn_set_rate,
+    .get_only = espn_get_only,
+    .set_only = espn_set_only,
 };

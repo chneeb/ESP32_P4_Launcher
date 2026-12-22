@@ -50,18 +50,49 @@ static papp_surface_t *s_surf;
 static int s_sw, s_sh;
 static papp_mutex_t *s_disp_mx;
 static papp_thread_t *s_draw_thread;         /* the thread that presents frames */
-static bool s_drawn;
+static bool s_drawn, s_owner_fixed;
+static int s_nbuf = 1, s_sbuf;               /* buffers wanted / of the surface */
+
+/* A game that presents from a worker thread (Quake: frame N goes out on core 1 while the game draws N+1)
+ * calls this on its game thread: that thread keeps the screen-edge taps (volume box). The game then also
+ * defines v1_present_idle(), which waits until the worker's present is done (before the volume box). */
+void v1_present_owner(void)
+{
+    s_draw_thread = papp_thread_self();
+    s_drawn = s_owner_fixed = true;
+}
+__attribute__((weak)) void v1_present_idle(void) {}
+
+static papp_surface_t *surface_for(int w, int h);
+
+/* The worker's way out (v1_pipe.c): a 2-buffer surface, the frame converted straight into its back buffer and
+ * presented asynchronously (the compositor scales and flips while the worker converts the next one).
+ * NULL: use display_write_frame_custom. */
+uint16_t *v1_frame_lock(int w, int h, int *stride)
+{
+    s_nbuf = 2;
+    papp_surface_t *s = surface_for(w, h);
+    if (!s) return NULL;
+    s_drawn = true;
+    return papp_disp_lock(s, stride);
+}
+
+void v1_frame_present(void)
+{
+    if (s_surf) papp_disp_present(s_surf);
+}
 
 static papp_surface_t *surface_for(int w, int h)
 {
-    if (s_surf && (w != s_sw || h != s_sh)) {
+    if (s_surf && (w != s_sw || h != s_sh || s_nbuf != s_sbuf)) {
         papp_disp_surface_destroy(s_surf);
         s_surf = NULL;
     }
     if (!s_surf) {
         papp_surface_cfg_t cfg = { .width = w, .height = h, .format = PAPP_PIXFMT_RGB565,
-                                   .scale = PAPP_SCALE_FIT_ASPECT, .buffers = 1 };
+                                   .scale = PAPP_SCALE_FIT_ASPECT, .buffers = s_nbuf };
         s_surf = papp_disp_surface_create(&cfg);
+        s_sbuf = s_nbuf;
         s_sw = w;
         s_sh = h;
     }
@@ -72,7 +103,7 @@ static void d_write_frame_custom(const uint16_t *buf, uint16_t w, uint16_t h, fl
 {
     papp_surface_t *s = surface_for(w, h);
     if (!s || !buf) return;
-    s_draw_thread = papp_thread_self();
+    if (!s_owner_fixed) s_draw_thread = papp_thread_self();
     s_drawn = true;
     if (!swap) {                            /* no copy: the PPA reads the game's buffer */
         papp_disp_present_ext(s, buf);
@@ -183,7 +214,7 @@ static void i_read(papp_gamepad_state_t *st)
     if (!draws) return;
     bool vol = edge > 0 || (V1_VOLUME_BUTTON && (b & V1_VOLUME_BUTTON) && !(prev & V1_VOLUME_BUTTON));
     prev = b;
-    if (vol) papp_ui_volume();
+    if (vol) { v1_present_idle(); papp_ui_volume(); }
 }
 
 /* ── Files: the SDK FS interface (the game's stdio sits on these) ──────── */
@@ -385,8 +416,14 @@ static const app_services_t s_svc = {
     .paddle_read = paddle,
 };
 
+/* The app's arguments, for v1 games that take any (Quake: "+timedemo demo1") */
+int v1_argc;
+char **v1_argv;
+
 int main(int argc, char **argv)
 {
+    v1_argc = argc;
+    v1_argv = argv;
     s_disp_mx = papp_mutex_create(true);
     int r = app_entry(&s_svc);
     if (s_stream) papp_audio_close(s_stream);

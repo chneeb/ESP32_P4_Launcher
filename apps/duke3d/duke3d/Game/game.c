@@ -8813,7 +8813,11 @@ int32_t playback(void)
 
     flushperms();
 
+#ifdef DUKE_BENCH
+	if(numplayers < 2 && ud.multimode_bot<2) foundemo = opendemoread(which_demo); /* bench builds: the attract demos */
+#else
 	if(numplayers < 2 && ud.multimode_bot<2) foundemo = 0; /* Skip demo on ESP32-P4 — go straight to menu */
+#endif
 
     if(foundemo == 0)
     {
@@ -8856,6 +8860,9 @@ int32_t playback(void)
 		}
 
         enterlevel(MODE_DEMO);
+#ifdef DUKE_BENCH
+        { extern void duke_bench_demo(void); duke_bench_demo(); }
+#endif
     }
 
     if(foundemo == 0 || in_menu || KB_KeyWaiting() || numplayers > 1)

@@ -44,6 +44,7 @@ enum {
     DL_DISPLAY     = 0x53,   /* u8 on: panel scan-out + backlight (bsp_display_scanout) */
     DL_BT          = 0x54,   /* text command (lx_bt_devlink)  -> text / JSON     */
     DL_C6          = 0x55,   /* "" = version + progress; "update [path]" = install a C6 image */
+    DL_SETUP       = 0x56,   /* text: "" = state, "run [step]" = open the first-start setup (lx_devlink_set_setup_hook) */
     DL_INPUT       = 0x51,   /* dl_input_* request; STATE      -> JSON            */
     DL_LOG         = 0x70,   /* async: text                                      */
     DL_EVENT       = 0x71,   /* async: JSON                                      */

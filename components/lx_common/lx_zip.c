@@ -72,7 +72,11 @@ static const char *name_ext(const char *name)
     return dot ? dot : "";
 }
 
-bool lx_zip_find(const char *zip, const char *exts, lx_zip_member_t *m)
+/* Calls cb for each file member (central directory order; folders, encrypted, ZIP64 and other methods
+ * skipped) until it returns true. False when the zip can't be read. */
+typedef bool (*member_cb)(const lx_zip_member_t *m, void *ctx);
+
+static bool scan(const char *zip, member_cb cb, void *ctx)
 {
     void *vbuf;
     FILE *f = zopen(zip, &vbuf);
@@ -97,37 +101,68 @@ bool lx_zip_find(const char *zip, const char *exts, lx_zip_member_t *m)
     heap_caps_free(buf);
     buf = ps_alloc(cd_size);
     if (!buf || !read_at(f, cd_off, buf, cd_size)) goto out;
+    ok = true;
 
     uint32_t p = 0;
+    lx_zip_member_t m;
     for (unsigned i = 0; i < count && p + 46 <= cd_size; i++) {
         const uint8_t *h = buf + p;
         if (rd32(h) != 0x02014b50) break;
         uint16_t flags = rd16(h + 8), method = rd16(h + 10);
         uint16_t nlen = rd16(h + 28), xlen = rd16(h + 30), clen = rd16(h + 32);
         if (p + 46 + nlen > cd_size) break;
-        char name[sizeof(m->name)];
-        size_t k = nlen < sizeof(name) - 1 ? nlen : sizeof(name) - 1;
-        memcpy(name, h + 46, k);
-        name[k] = 0;
+        size_t k = nlen < sizeof(m.name) - 1 ? nlen : sizeof(m.name) - 1;
+        memcpy(m.name, h + 46, k);
+        m.name[k] = 0;
         p += 46 + nlen + xlen + clen;
-        if (!k || name[k - 1] == '/' || (flags & 1) || (method != 0 && method != 8)) continue;
+        if (!k || m.name[k - 1] == '/' || (flags & 1) || (method != 0 && method != 8)) continue;
         if (k < nlen) continue;                 /* name too long to keep */
-        if (!ext_in(exts, name_ext(name))) continue;
-        uint32_t usize = rd32(h + 24), csize = rd32(h + 20), off = rd32(h + 42);
-        if (usize == 0xffffffffu || csize == 0xffffffffu || off == 0xffffffffu) continue;   /* ZIP64 */
-        memcpy(m->name, name, k + 1);
-        m->usize = usize;
-        m->csize = csize;
-        m->crc = rd32(h + 16);
-        m->hdr_off = off;
-        m->method = method;
-        ok = true;
-        break;
+        m.usize = rd32(h + 24);
+        m.csize = rd32(h + 20);
+        m.hdr_off = rd32(h + 42);
+        if (m.usize == 0xffffffffu || m.csize == 0xffffffffu || m.hdr_off == 0xffffffffu) continue;   /* ZIP64 */
+        m.crc = rd32(h + 16);
+        m.method = method;
+        if (cb(&m, ctx)) break;
     }
 out:
     heap_caps_free(buf);
     zclose(f, vbuf);
     return ok;
+}
+
+struct find_ctx { const char *exts; lx_zip_member_t *m; bool found; };
+
+static bool find_cb(const lx_zip_member_t *m, void *ctx)
+{
+    struct find_ctx *c = ctx;
+    if (!ext_in(c->exts, name_ext(m->name))) return false;
+    *c->m = *m;
+    c->found = true;
+    return true;
+}
+
+bool lx_zip_find(const char *zip, const char *exts, lx_zip_member_t *m)
+{
+    struct find_ctx c = { exts, m, false };
+    return scan(zip, find_cb, &c) && c.found;
+}
+
+struct list_ctx { lx_zip_member_t *out; int max, n; };
+
+static bool list_cb(const lx_zip_member_t *m, void *ctx)
+{
+    struct list_ctx *c = ctx;
+    if (c->n < c->max) c->out[c->n] = *m;
+    c->n++;
+    return false;
+}
+
+int lx_zip_list(const char *zip, lx_zip_member_t *out, int max)
+{
+    struct list_ctx c = { out, max, 0 };
+    if (!scan(zip, list_cb, &c) || c.n > max) return -1;
+    return c.n;
 }
 
 bool lx_zip_for(const char *path, char *zip, size_t len, lx_zip_member_t *m)

@@ -29,11 +29,21 @@ typedef struct {
     uint8_t channel;
 } lx_net_ap_t;
 
+/* Starts esp_hosted with the board's C6 wiring (bsp_c6_sdio), in the background: call right after bsp_init
+ * (it powers the C6). esp_hosted's own start before app_main is off (sdkconfig.defaults) */
+void lx_net_hosted_start(void);
 esp_err_t lx_net_init(void);                /* task, time zone; joins a saved network */
 
 lx_net_state_t lx_net_state(void);
 const char *lx_net_ssid(void);              /* connected or saved network, "" if none */
 const char *lx_net_ip(void);
+
+/* Effective scan-free policy. Only Settings persists it in NVS. A PAPP override ends at teardown. */
+bool lx_net_espnow_only(void);
+bool lx_net_mode_pending(void);
+esp_err_t lx_net_mode_error(void);
+esp_err_t lx_net_set_espnow_only(bool enabled); /* enqueue; poll pending and error */
+esp_err_t lx_net_app_set_espnow_only(bool enabled); /* temporary for this run; caller stopped ESPN */
 
 void lx_net_scan(void);                     /* result: lx_net_scan_results */
 int  lx_net_scan_results(lx_net_ap_t *out, int max);    /* -1 while scanning */
@@ -92,3 +102,4 @@ const char *lx_net_tz_name(int index);
 int         lx_net_tz_get(void);            /* 0 = not set: clock shown as DevLink set it */
 void        lx_net_tz_set(int index);
 void        lx_net_time_sync(void);   /* NTP now (once connected); the result also goes to the RTC */
+uint32_t    lx_net_time_syncs(void);  /* times NTP has set the clock since boot */

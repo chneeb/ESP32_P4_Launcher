@@ -1,8 +1,8 @@
 # Community apps
 
 Apps shared by their authors as a built `.papp`, without the source. After a pull request adding one is
-merged, the app appears in the **Store** under **Community**, with its author, and installs into the
-Community folder on the home screen. Community apps are not reviewed: see
+merged, the app appears in the **Store** under **Community**, with its author, and installs into the folder
+of its `category` on the home screen (Games, Emulators, Education, Tools), or the Community folder without one. Community apps are not reviewed: see
 [Sharing your app](../README.md#sharing-your-app) in the main README before you install or submit one.
 
 ## Share an app

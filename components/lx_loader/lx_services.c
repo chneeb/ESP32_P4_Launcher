@@ -7,15 +7,20 @@
  * Manager only force-deletes an app task while that counter is zero, so an
  * app is never killed while it holds a launcher/driver lock (heap, VFS, ...).
  */
+#include "lx_common.h"
 #include "lx_services.h"
 #include "lx_usbd.h"
+#include "lx_usbdisk.h"
 
 #include <stdio.h>
+#include <inttypes.h>
 #include <time.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <limits.h>
 #include "esp_random.h"
 #include <strings.h>
 
@@ -27,6 +32,9 @@
 #include "esp_chip_info.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
+#include "esp_psram.h"
+#include "soc/soc.h"
+#include "soc/cache_reg.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -133,7 +141,7 @@ static void *s_file_bufs[MAX_FILES];
  * The buffer must outlive the file: free it after fclose. NULL keeps the default. */
 void *lx_file_fast_io(FILE *f)
 {
-    void *buf = heap_caps_aligned_alloc(64, LX_FILE_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    void *buf = heap_caps_aligned_alloc(LX_CACHE_LINE, LX_FILE_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
     if (buf && setvbuf(f, buf, _IOFBF, LX_FILE_BUF_SIZE) != 0) {
         heap_caps_free(buf);
         buf = NULL;
@@ -247,6 +255,19 @@ static uint32_t mem_idf_caps(uint32_t caps, size_t size)
     return c;
 }
 
+/* Internal RAM the launcher keeps for itself while an app runs (#161): newlib's lock for each
+ * fopen, SD DMA bounce buffers, Wi-Fi and its own tasks need it, and some of those abort when it
+ * is gone. An app's request without PAPP_MEM_FAST that would leave less than this free (or less
+ * DMA-capable RAM) goes to PSRAM instead; PAPP_MEM_FAST may still go below it. */
+#define APP_INTERNAL_FLOOR  (48 * 1024)
+
+static bool internal_low(size_t size)
+{
+    size_t need = size + APP_INTERNAL_FLOOR;
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < need ||
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < need;
+}
+
 static void *mem_alloc(size_t size, uint32_t caps, size_t align)
 {
     SVC_ENTER();
@@ -258,13 +279,17 @@ static void *mem_alloc(size_t size, uint32_t caps, size_t align)
     }
     uint32_t c = mem_idf_caps(caps, size);
     if (caps & PAPP_MEM_DMA) {
-        if (align < 64) align = 64;
-        size = (size + 63) & ~(size_t)63;    /* PPA/DMA want whole cache lines */
+        if (align < LX_CACHE_LINE) align = LX_CACHE_LINE;
+        size = LX_CACHE_ROUND(size);         /* PPA/DMA want whole cache lines */
     }
+    bool no_pref = !(caps & (PAPP_MEM_FAST | PAPP_MEM_LARGE));
+    if (no_pref && (c & MALLOC_CAP_INTERNAL) && internal_low(size))
+        c ^= MALLOC_CAP_SPIRAM | MALLOC_CAP_INTERNAL;   /* keep the launcher's floor */
     void *p = align > 4 ? heap_caps_aligned_alloc(align, size, c) : heap_caps_malloc(size, c);
-    if (!p && !(caps & (PAPP_MEM_FAST | PAPP_MEM_LARGE))) {
+    if (!p && no_pref) {
         c ^= MALLOC_CAP_SPIRAM | MALLOC_CAP_INTERNAL;   /* no preference: try the other pool */
-        p = align > 4 ? heap_caps_aligned_alloc(align, size, c) : heap_caps_malloc(size, c);
+        if (!(c & MALLOC_CAP_INTERNAL) || !internal_low(size))
+            p = align > 4 ? heap_caps_aligned_alloc(align, size, c) : heap_caps_malloc(size, c);
     }
     track_add(p);
     SVC_LEAVE();
@@ -281,9 +306,10 @@ static void *mem_realloc(void *ptr, size_t size)
     if (lx_lpram_owns(ptr)) {                   /* stays in low-power RAM */
         p = lx_lpram_realloc(ptr, size);
     } else {
-        uint32_t c = MALLOC_CAP_8BIT | (size >= 1024 ? MALLOC_CAP_SPIRAM : 0);
+        bool to_psram = size >= 1024 || internal_low(size);  /* small blocks: the floor as in mem_alloc */
+        uint32_t c = MALLOC_CAP_8BIT | (to_psram ? MALLOC_CAP_SPIRAM : 0);
         p = heap_caps_realloc(ptr, size, c);
-        if (!p && size >= 1024) p = heap_caps_realloc(ptr, size, MALLOC_CAP_8BIT);
+        if (!p && to_psram && !internal_low(size)) p = heap_caps_realloc(ptr, size, MALLOC_CAP_8BIT);
     }
     if (p) track_add(p);
     else if (ptr && size) track_add(ptr);    /* realloc failed: old block still owned */
@@ -414,19 +440,33 @@ static void mem_code_free(void *code)
     SVC_LEAVE();
 }
 
+/* Data cache written back, instruction cache dropped: PAPP_E_OK only when both were done
+ * (a refused sync would leave the core running stale instructions) */
+static int code_msync(uintptr_t a, uintptr_t e)
+{
+    esp_err_t e1 = esp_cache_msync((void *)a, e - a, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    esp_err_t e2 = esp_cache_msync((void *)a, e - a, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+    __asm__ volatile("fence.i" ::: "memory");
+    if (e1 != ESP_OK || e2 != ESP_OK) {
+        ESP_LOGE(TAG, "code_sync %p+%u refused (%s / %s)", (void *)a, (unsigned)(e - a), esp_err_to_name(e1),
+                 esp_err_to_name(e2));
+        return PAPP_E_ARG;
+    }
+    return PAPP_E_OK;
+}
+
 static int mem_code_sync(void *code, size_t size)
 {
-    uintptr_t a = (uintptr_t)code & ~(uintptr_t)63, e = ((uintptr_t)code + size + 63) & ~(uintptr_t)63;
+    /* whole PSRAM cache lines (64 or 128 bytes): esp_cache_msync refuses anything else */
+    uintptr_t a = (uintptr_t)code & ~(uintptr_t)(LX_CACHE_LINE - 1);
+    uintptr_t e = ((uintptr_t)code + size + LX_CACHE_LINE - 1) & ~(uintptr_t)(LX_CACHE_LINE - 1);
     if (!code || !size) return PAPP_E_ARG;
     SVC_ENTER();
     int rc = PAPP_E_ARG;
     for (int i = 0; i < MAX_CODE; i++) {
         uintptr_t b = (uintptr_t)s_code[i].exec;
         if (b && a >= b && e <= b + s_code[i].size) {
-            esp_cache_msync((void *)a, e - a, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-            esp_cache_msync((void *)a, e - a, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
-            __asm__ volatile("fence.i" ::: "memory");
-            rc = PAPP_E_OK;
+            rc = code_msync(a, e);
             break;
         }
     }
@@ -434,13 +474,66 @@ static int mem_code_sync(void *code, size_t size)
      * Launchers up to 0.29.1 return PAPP_E_ARG here, so apps can test for it. */
     if (rc != PAPP_E_OK && esp_ptr_internal((void *)a) && esp_ptr_internal((void *)(e - 1)) &&
         esp_ptr_executable((void *)a) && esp_ptr_executable((void *)(e - 1))) {
-        esp_cache_msync((void *)a, e - a, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-        esp_cache_msync((void *)a, e - a, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
-        __asm__ volatile("fence.i" ::: "memory");
-        rc = PAPP_E_OK;
+        rc = code_msync(a, e);
     }
     SVC_LEAVE();
     return rc;
+}
+
+/* L2 cache autoload (MEM v4). Hardware sections 1..3 are the app's slots 0..2 (section 0 left
+ * to the launcher). IDF saves the autoload enable once at start-up (cache_hal.c s_cache_hal_init_ctx)
+ * and puts that back after every flash / MMU operation (app start, NVS, OTA, code_alloc): the
+ * snapshot is taken again after each change, or the next such operation would undo it. */
+extern void s_cache_hal_init_ctx(void);
+#define L2AL_CTRL        (DR_REG_CACHE_BASE + 0x2b4)
+#define L2AL_ADDR(n)     (DR_REG_CACHE_BASE + 0x2b8 + 8 * (n))
+#define L2AL_SIZE(n)     (DR_REG_CACHE_BASE + 0x2bc + 8 * (n))
+#define L2AL_SCT_ENA(n)  (1u << (8 + (n)))
+#define L2AL_ENA         1u
+static portMUX_TYPE s_autoload_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void autoload_set(int sct, uintptr_t a, size_t n)
+{
+    portENTER_CRITICAL(&s_autoload_lock);
+    uint32_t ctrl = REG_READ(L2AL_CTRL) & ~L2AL_SCT_ENA(sct);
+    REG_WRITE(L2AL_CTRL, ctrl);              /* section off before its range changes */
+    if (n) {
+        REG_WRITE(L2AL_ADDR(sct), (uint32_t)a);
+        REG_WRITE(L2AL_SIZE(sct), (uint32_t)n);
+        ctrl |= L2AL_SCT_ENA(sct);
+    }
+    if (ctrl & (L2AL_SCT_ENA(0) | L2AL_SCT_ENA(1) | L2AL_SCT_ENA(2) | L2AL_SCT_ENA(3))) ctrl |= L2AL_ENA;
+    else ctrl &= ~L2AL_ENA;
+    REG_WRITE(L2AL_CTRL, ctrl);
+    s_cache_hal_init_ctx();
+    portEXIT_CRITICAL(&s_autoload_lock);
+}
+
+static int mem_cache_autoload(int slot, const void *addr, size_t size)
+{
+    if (slot < 0 || slot >= PAPP_MEM_AUTOLOAD_SLOTS) return PAPP_E_ARG;
+    uintptr_t lo = SOC_EXTRAM_LOW, hi = SOC_EXTRAM_LOW + esp_psram_get_size();
+    uintptr_t a = 0, e = 0;
+    if (size) {
+        if (addr) { a = (uintptr_t)addr; e = a + size; }
+        else      { a = lo; e = hi; }
+        if (a < lo || e > hi || e <= a) return PAPP_E_ARG;
+        a &= ~(uintptr_t)(LX_CACHE_LINE - 1);
+        e = (e + LX_CACHE_LINE - 1) & ~(uintptr_t)(LX_CACHE_LINE - 1);
+    }
+    SVC_ENTER();
+    autoload_set(slot + 1, a, e - a);
+    ESP_LOGI(TAG, "L2 autoload slot %d: %s 0x%08x+%u (ctrl 0x%08" PRIx32 ")", slot, size ? "on" : "off",
+             (unsigned)a, (unsigned)(e - a), REG_READ(L2AL_CTRL));
+    SVC_LEAVE();
+    return PAPP_E_OK;
+}
+
+static void autoload_teardown(void)
+{
+    if (!(REG_READ(L2AL_CTRL) & (L2AL_SCT_ENA(1) | L2AL_SCT_ENA(2) | L2AL_SCT_ENA(3)))) return;
+    for (int s = 1; s <= PAPP_MEM_AUTOLOAD_SLOTS; s++) autoload_set(s, 0, 0);
+    ESP_LOGI(TAG, "L2 autoload off (ctrl 0x%08" PRIx32 ")", REG_READ(L2AL_CTRL));
 }
 
 static const papp_if_mem_t s_if_mem = {
@@ -452,6 +545,7 @@ static const papp_if_mem_t s_if_mem = {
     .code_alloc = mem_code_alloc,
     .code_free  = mem_code_free,
     .code_sync  = mem_code_sync,
+    .cache_autoload = mem_cache_autoload,
 };
 
 /* â”€â”€ Zipped ROMs â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
@@ -577,13 +671,78 @@ static bool read_only(const char *mode)
     return mode && mode[0] == 'r' && !strchr(mode, '+');
 }
 
+typedef struct {
+    lx_usbdisk_iso_file_t file;
+    uint64_t position;
+} optical_file_t;
+
+static ssize_t optical_file_read(void *cookie, char *buffer, size_t length)
+{
+    optical_file_t *file = cookie;
+    size_t read_bytes = 0;
+    if (lx_usbdisk_iso_read_at(&file->file, file->position, buffer, length,
+                               &read_bytes) != ESP_OK) return -1;
+    file->position += read_bytes;
+    return (ssize_t)read_bytes;
+}
+
+static int optical_file_seek(void *cookie, off_t *offset, int whence)
+{
+    optical_file_t *file = cookie;
+    const int64_t base = whence == SEEK_SET ? 0 :
+                         whence == SEEK_CUR ? file->position :
+                         whence == SEEK_END ? file->file.size : -1;
+    const int64_t target = base + *offset;
+    if (base < 0 || target < 0 || (uint64_t)target > file->file.size) return -1;
+    file->position = (uint64_t)target;
+    *offset = (off_t)target;
+    return 0;
+}
+
+static int optical_file_close(void *cookie)
+{
+    optical_file_t *file = cookie;
+    lx_usbdisk_iso_close(&file->file);
+    free(file);
+    return 0;
+}
+
+static FILE *optical_file_open(const char *path)
+{
+    optical_file_t *cookie = calloc(1, sizeof(*cookie));
+    if (!cookie) return NULL;
+    if (lx_usbdisk_iso_open(path, &cookie->file) != ESP_OK) {
+        free(cookie);
+        return NULL;
+    }
+    FILE *f = fopencookie(cookie, "rb", (cookie_io_functions_t){
+        .read = optical_file_read,
+        .seek = optical_file_seek,
+        .close = optical_file_close,
+    });
+    if (!f) {
+        lx_usbdisk_iso_close(&cookie->file);
+        free(cookie);
+        return NULL;
+    }
+    /* Keep the device reads in useful chunks; unbuffered stdio can trigger a
+     * separate SCSI read for every byte requested by a consumer. */
+    (void)setvbuf(f, NULL, _IOFBF, 8192);
+    return f;
+}
+
 /* â”€â”€ FS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 
 static papp_file_t *fs_open(const char *path, const char *mode)
 {
+    USB0_ALIAS(path);
     SVC_ENTER();
     FILE *f = fopen(path, mode);
     bool fast_io = true;
+    if (!f && read_only(mode) && lx_usbdisk_is_path(path)) {
+        f = optical_file_open(path);
+        fast_io = false;
+    }
     if (!f && read_only(mode)) f = zip_open(path, &fast_io);
     if (f && !file_track(f, fast_io)) {
         fclose(f);
@@ -591,6 +750,7 @@ static papp_file_t *fs_open(const char *path, const char *mode)
         ESP_LOGE(TAG, "too many open files");
     }
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return (papp_file_t *)f;
 }
 
@@ -646,40 +806,60 @@ static long fs_tell(papp_file_t *f)
 static long fs_size(const char *path)
 {
     struct stat st;
+    USB0_ALIAS(path);
     SVC_ENTER();
     long r = stat(path, &st) == 0 ? (long)st.st_size : -1;
+    if (r < 0 && lx_usbdisk_is_path(path)) {
+        lx_usbdisk_iso_file_t file;
+        if (lx_usbdisk_iso_open(path, &file) == ESP_OK) {
+            r = file.size <= LONG_MAX ? (long)file.size : -1;
+            lx_usbdisk_iso_close(&file);
+        }
+    }
     if (r < 0) {                                /* a zipped ROM under its virtual name */
         char zip[300];
         lx_zip_member_t m;
         if (lx_zip_for(path, zip, sizeof(zip), &m)) r = (long)m.usize;
     }
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return r;
 }
 
 static int fs_remove(const char *path)
 {
+    USB0_ALIAS(path);
     SVC_ENTER();
     int r = remove(path);
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return r;
 }
 
 static int fs_mkdir(const char *path)
 {
+    USB0_ALIAS(path);
     SVC_ENTER();
     int r = mkdir(path, 0775);
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return r;
 }
 
 /* FS v2: stat, rename, rmdir and directories. Directories are tracked like files and
  * closed at the end of the run. */
-static DIR *s_dirs[PAPP_FS_MAX_DIRS];
+#define ISO_DIR_CAP 512
+typedef struct {
+    DIR *native;
+    lx_usbdisk_iso_entry_t *iso_entries;
+    size_t iso_count, iso_index;
+} fs_dir_t;
+static fs_dir_t *s_dirs[PAPP_FS_MAX_DIRS];
 
 static int fs_stat(const char *path, papp_stat_t *out)
 {
     struct stat st;
+    USB0_ALIAS(path);
     SVC_ENTER();
     int r = stat(path, &st);
     if (r == 0 && out) {
@@ -687,59 +867,114 @@ static int fs_stat(const char *path, papp_stat_t *out)
         out->is_dir = S_ISDIR(st.st_mode);
         out->size = out->is_dir ? 0 : (int64_t)st.st_size;
         out->mtime = (int64_t)st.st_mtime;
+    } else if (r != 0 && out && lx_usbdisk_is_path(path)) {
+        lx_usbdisk_iso_file_t file;
+        if (lx_usbdisk_iso_open(path, &file) == ESP_OK) {
+            memset(out, 0, sizeof(*out));
+            out->size = file.size <= INT64_MAX ? (int64_t)file.size : INT64_MAX;
+            lx_usbdisk_iso_close(&file);
+            r = 0;
+        } else {
+            lx_usbdisk_iso_entry_t probe;
+            size_t count = 0;
+            esp_err_t err = lx_usbdisk_iso_list(path, &probe, 1, &count);
+            if (err == ESP_OK || err == ESP_ERR_NO_MEM) {
+                memset(out, 0, sizeof(*out));
+                out->is_dir = 1;
+                r = 0;
+            }
+        }
     }
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return r == 0 ? 0 : -1;
 }
 
 static int fs_rename(const char *from, const char *to)
 {
+    USB0_ALIAS(from);
+    USB0_ALIAS(to);
     SVC_ENTER();
     int r = rename(from, to);
     SVC_LEAVE();
+    USB0_ALIAS_FREE(from);
+    USB0_ALIAS_FREE(to);
     return r == 0 ? 0 : -1;
 }
 
 static int fs_rmdir(const char *path)
 {
+    USB0_ALIAS(path);
     SVC_ENTER();
     int r = rmdir(path);
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return r == 0 ? 0 : -1;
 }
 
 static papp_dir_t *fs_opendir(const char *path)
 {
+    USB0_ALIAS(path);
     SVC_ENTER();
-    DIR *d = NULL;
+    fs_dir_t *d = NULL;
     int slot = -1;
     for (int i = 0; i < PAPP_FS_MAX_DIRS && slot < 0; i++)
         if (!s_dirs[i]) slot = i;
-    if (slot >= 0 && (d = opendir(path)) != NULL) s_dirs[slot] = d;
+    if (slot >= 0) {
+        d = calloc(1, sizeof(*d));
+        if (d) {
+            d->native = opendir(path);
+            if (!d->native && lx_usbdisk_is_path(path)) {
+                d->iso_entries = heap_caps_calloc(ISO_DIR_CAP, sizeof(*d->iso_entries),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (d->iso_entries) {
+                    esp_err_t err = lx_usbdisk_iso_list(path, d->iso_entries, ISO_DIR_CAP,
+                                                        &d->iso_count);
+                    if (err != ESP_OK && err != ESP_ERR_NO_MEM) {
+                        heap_caps_free(d->iso_entries);
+                        d->iso_entries = NULL;
+                    }
+                }
+            }
+            if (d->native || d->iso_entries) s_dirs[slot] = d;
+            else { free(d); d = NULL; }
+        }
+    }
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return (papp_dir_t *)d;
 }
 
 static int dir_slot(papp_dir_t *d)
 {
     for (int i = 0; d && i < PAPP_FS_MAX_DIRS; i++)
-        if (s_dirs[i] == (DIR *)d) return i;
+        if (s_dirs[i] == (fs_dir_t *)d) return i;
     return -1;
 }
 
 static int fs_readdir(papp_dir_t *d, papp_dirent_t *out)
 {
-    if (dir_slot(d) < 0 || !out) return -1;
+    int slot = dir_slot(d);
+    if (slot < 0 || !out) return -1;
     SVC_ENTER();
     int r = 0;
-    struct dirent *e;
-    while ((e = readdir((DIR *)d)) != NULL) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    fs_dir_t *handle = s_dirs[slot];
+    if (handle->native) {
+        struct dirent *e;
+        while ((e = readdir(handle->native)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            memset(out, 0, sizeof(*out));
+            strlcpy(out->name, e->d_name, sizeof(out->name));
+            out->is_dir = e->d_type == DT_DIR;
+            r = 1;
+            break;
+        }
+    } else if (handle->iso_index < handle->iso_count) {
+        const lx_usbdisk_iso_entry_t *entry = &handle->iso_entries[handle->iso_index++];
         memset(out, 0, sizeof(*out));
-        strlcpy(out->name, e->d_name, sizeof(out->name));
-        out->is_dir = e->d_type == DT_DIR;
+        strlcpy(out->name, entry->name, sizeof(out->name));
+        out->is_dir = entry->is_dir;
         r = 1;
-        break;
     }
     SVC_LEAVE();
     return r;
@@ -750,7 +985,9 @@ static void fs_closedir(papp_dir_t *d)
     int i = dir_slot(d);
     if (i < 0) return;
     SVC_ENTER();
-    closedir(s_dirs[i]);
+    if (s_dirs[i]->native) closedir(s_dirs[i]->native);
+    heap_caps_free(s_dirs[i]->iso_entries);
+    free(s_dirs[i]);
     s_dirs[i] = NULL;
     SVC_LEAVE();
 }
@@ -758,9 +995,11 @@ static void fs_closedir(papp_dir_t *d)
 static int fs_space(const char *path, uint64_t *total_bytes, uint64_t *free_bytes)
 {
     if (!path || !path[0]) return -1;
+    USB0_ALIAS(path);
     SVC_ENTER();
     esp_err_t err = esp_vfs_fat_info(path, total_bytes, free_bytes);
     SVC_LEAVE();
+    USB0_ALIAS_FREE(path);
     return err == ESP_OK ? 0 : -1;
 }
 
@@ -792,6 +1031,7 @@ static const papp_iface_hdr_t *const s_registry[] = {
     &s_if_fs.hdr,
     &lx_if_disp.hdr,
     &lx_if_audi.hdr,
+    &lx_if_micr.hdr,
     &lx_if_inpt.hdr,
     &lx_if_thrd.hdr,
     &lx_if_ui.hdr,
@@ -812,6 +1052,7 @@ void lx_svc_init(lx_app_log_sink_t log_sink)
 {
     s_log_sink = log_sink;
     s_track_lock = xSemaphoreCreateMutex();
+    lx_svc_mic_init();
     lx_svc_codec_init();
     lx_svc_net_init();
     lx_svc_ble_init();
@@ -866,9 +1107,16 @@ void lx_svc_end_run(uint32_t *leaked_allocs, uint32_t *leaked_bytes, uint32_t *l
             code_release(&s_code[i]);
             na++;
         }
+    autoload_teardown();
 
     for (int i = 0; i < PAPP_FS_MAX_DIRS; i++)
-        if (s_dirs[i]) { closedir(s_dirs[i]); s_dirs[i] = NULL; nf++; }
+        if (s_dirs[i]) {
+            if (s_dirs[i]->native) closedir(s_dirs[i]->native);
+            heap_caps_free(s_dirs[i]->iso_entries);
+            free(s_dirs[i]);
+            s_dirs[i] = NULL;
+            nf++;
+        }
     for (int i = 0; i < MAX_FILES; i++) {
         if (s_files[i]) {
             fclose(s_files[i]);
@@ -884,9 +1132,10 @@ void lx_svc_end_run(uint32_t *leaked_allocs, uint32_t *leaked_bytes, uint32_t *l
     lx_svc_espn_end_run();      /* ESP-NOW off on the C6, before NET lets the radio go */
     lx_svc_net_end_run();       /* after the threads: none of them is in a call */
     lx_svc_ble_end_run();       /* advertising, connections, GATT table, host */
-    lx_svc_usbh_end_run();      /* USB devices the app left open */
     lx_svc_pwr_end_run();       /* charging back on if the app stopped it */
     lx_svc_cam_end_run();       /* the camera: a recording finished, the stream and its buffers stopped */
+    lx_svc_mic_end_run();       /* microphone RX DMA is on-demand and always stopped at app exit */
+    lx_svc_usbh_end_run();      /* USB devices the app left open, including a USB microphone */
     lx_svc_codec_end_run();     /* JPEG engines and their buffers */
     lx_usbd_end_run();          /* USB-C back to the launcher's USB link */
     lx_ui_reset();              /* a browser the app was killed in */

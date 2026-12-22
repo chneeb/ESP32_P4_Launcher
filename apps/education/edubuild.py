@@ -5,8 +5,8 @@ Education apps are for students: they go into the Education folder of the home s
 into the Store catalogue. Their objects live in build/education/<dir>, which
 tools/make_apps_release.py doesn't look at.
 
-Every education app is linked with common/edu_ui.c (touch UI, log panel, the remotes' Control
-screen; see common/edu_ui.h). An app's build.py:
+Every education app is linked with the SDK's UI kit (papp-sdk/src/ui/ui.c, papp/ui.h: touch UI,
+log panel) and common/edu_kit.c (the remotes' Control screen, old colour names; see common/edu_kit.h). An app's build.py:
     import edubuild
     edubuild.build("ble_remote", ["main.c"], libc=True)      # sources relative to the app's folder
 An app with LVGL (its own copy, linked in; lv_conf.h beside main.c):
@@ -30,16 +30,17 @@ FOLDER_ICON = os.path.join(ROOT, "apps", "common", "icons", "folder_education.pn
 
 LVGL_DIR = os.path.join(ROOT, "launcher", "managed_components", "lvgl__lvgl")
 LVGL_SKIP = ("drivers", "libs/", "draw/nxp", "draw/renesas", "draw/sdl", "draw/vg_lite", "others/vg_lite_tvg",
+             "draw/espressif", "draw/eve", "draw/nanovg", "draw/nema_gfx", "draw/opengles", "draw/sifli", "draw/dma2d",
              "stdlib/micropython", "stdlib/rtthread", "osal/lv_")    # not used: GPUs, OS ports, image libraries
 LVGL_KEEP = ("libs/bin_decoder/",)            # lv_init needs LVGL's own image format
 
 
 def lvgl(sources, kw):
-    """Adds LVGL (the launcher's copy, 9.2.2, from launcher/managed_components) to an app's build.
+    """Adds LVGL (the launcher's copy, 9.6.1, from launcher/managed_components) to an app's build.
     lv_conf.h goes beside the app's sources. Returns the sources with LVGL's appended."""
     src = os.path.join(LVGL_DIR, "src")
     if not os.path.isdir(src):
-        sys.exit("LVGL not found: run `idf.py reconfigure` in launcher/ once (it fetches LVGL 9.2.2)")
+        sys.exit("LVGL not found: run `idf.py reconfigure` in launcher/ once (it fetches LVGL 9.6.1)")
     lv = []
     for d, _, files in os.walk(src):
         rel = os.path.relpath(d, src).replace(os.sep, "/")
@@ -62,8 +63,9 @@ def lvgl(sources, kw):
 def build(name, sources, **kw):
     app_dir = os.path.dirname(os.path.abspath(inspect.stack()[1].filename))
     out = os.path.join(ROOT, "build", "education", name)
-    common = os.path.join(HERE, "common")                # edu_ui: every education app gets it
-    srcs = [os.path.join(app_dir, s) for s in sources] + [os.path.join(common, "edu_ui.c")]
+    common = os.path.join(HERE, "common")                # edu_ui.h forwarder: every education app gets it
+    ui_src = os.path.join(ROOT, "papp-sdk", "src", "ui", "ui.c")
+    srcs = [os.path.join(app_dir, s) for s in sources] + [ui_src, os.path.join(common, "edu_kit.c")]
     kw["includes"] = list(kw.get("includes", ())) + [common]
     papp_build.build(name, srcs, out_dir=out, **kw)
 

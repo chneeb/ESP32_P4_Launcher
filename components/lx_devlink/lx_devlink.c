@@ -192,6 +192,9 @@ static void dl_send_async(uint8_t type, uint8_t flags, uint16_t seq,
     if (tcp_host_alive()) dl_send_on(DL_TRANSPORT_TCP, type, flags, seq, payload, len, lock_to);
 }
 
+static void (*s_setup_hook)(const char *cmd, char *out, size_t cap);
+void lx_devlink_set_setup_hook(void (*hook)(const char *cmd, char *out, size_t cap)) { s_setup_hook = hook; }
+
 static void reply(uint8_t req, uint16_t seq, const void *p, uint32_t len)
 {
     dl_send(req | 0x80, 0, seq, p, len, portMAX_DELAY);
@@ -375,16 +378,49 @@ static void h_info(uint16_t seq)
     if (run) jcat(&j, ",\"slot\":\"%s\",\"slot_addr\":%lu,\"slot_size\":%lu", run->label,
                   (unsigned long)run->address, (unsigned long)run->size);
     lx_usbdisk_info_t usb;                  /* a USB drive at /usb (lx_usbdisk) */
+#define USB_MEDIA_NAME(m) ((m) == LX_USBDISK_MEDIA_FLOPPY ? "floppy" : \
+                           (m) == LX_USBDISK_MEDIA_CDROM ? "cdrom" : \
+                           (m) == LX_USBDISK_MEDIA_DVDROM ? "dvdrom" : "disk")
     lx_usbdisk_info(&usb);
-    jcat(&j, ",\"usb_drive\":{\"present\":%s,\"mounted\":%s,\"high_speed\":%s,\"total\":%llu,\"free\":%llu,\"label\":",
-         usb.present ? "true" : "false", usb.mounted ? "true" : "false", usb.high_speed ? "true" : "false",
-         (unsigned long long)usb.total_bytes, (unsigned long long)usb.free_bytes);
+    const char *usb_media = USB_MEDIA_NAME(usb.media_type);
+    jcat(&j, ",\"usb_drive\":{\"present\":%s,\"mounted\":%s,\"high_speed\":%s,\"media\":",
+         usb.present ? "true" : "false", usb.mounted ? "true" : "false", usb.high_speed ? "true" : "false");
+    jstr(&j, usb_media);
+    jcat(&j, ",\"device_bytes\":%llu,\"total\":%llu,\"free\":%llu,\"label\":",
+         (unsigned long long)usb.device_bytes, (unsigned long long)usb.total_bytes,
+         (unsigned long long)usb.free_bytes);
     jstr(&j, usb.label);
     jcat(&j, ",\"product\":");
     jstr(&j, usb.product);
     jcat(&j, ",\"error\":");
     jstr(&j, usb.error ? usb.error : "");
     jcat(&j, "}");
+    jcat(&j, ",\"usb_drives\":[");
+    bool first_usb = true;
+    for (unsigned i = 0; i < LX_USBDISK_MAX_DEVICES; ++i) {
+        lx_usbdisk_info_t drive;
+        lx_usbdisk_info_at(i, &drive);
+        if (!drive.present) continue;
+        if (!first_usb) jcat(&j, ",");
+        first_usb = false;
+        char path[8];
+        if (i) snprintf(path, sizeof(path), "/usb%u", i);
+        else strlcpy(path, "/usb", sizeof(path));
+        jcat(&j, "{\"path\":");
+        jstr(&j, path);
+        jcat(&j, ",\"mounted\":%s,\"media\":", drive.mounted ? "true" : "false");
+        jstr(&j, USB_MEDIA_NAME(drive.media_type));
+        jcat(&j, ",\"device_bytes\":%llu,\"total\":%llu,\"free\":%llu,\"label\":",
+             (unsigned long long)drive.device_bytes,
+             (unsigned long long)drive.total_bytes, (unsigned long long)drive.free_bytes);
+        jstr(&j, drive.label);
+        jcat(&j, ",\"product\":");
+        jstr(&j, drive.product);
+        jcat(&j, ",\"error\":");
+        jstr(&j, drive.error ? drive.error : "");
+        jcat(&j, "}");
+    }
+    jcat(&j, "]");
     jcat(&j, ",\"time\":%lld,\"rtc\":%lld,\"reset_reason\":%d}", (long long)time(NULL), (long long)rtc,
          (int)esp_reset_reason());
     reply(DL_INFO, seq, j.buf, j.len);
@@ -728,9 +764,6 @@ static void h_input(uint16_t seq, const uint8_t *p, uint32_t len)
     }
 }
 
-/* Boards without it */
-__attribute__((weak)) esp_err_t bsp_display_scanout(bool on) { return ESP_ERR_NOT_SUPPORTED; }
-
 static void dispatch(uint8_t type, uint16_t seq, uint8_t *p, uint32_t len)
 {
     p[len] = 0;   /* string payloads are NUL-terminated for free */
@@ -839,6 +872,15 @@ static void dispatch(uint8_t type, uint16_t seq, uint8_t *p, uint32_t len)
         reply_str(type, seq, lx_bt_devlink(cmd));
         break;
     }
+    case DL_SETUP: {
+        char cmd[64], out[256] = "setup: not in this launcher";
+        size_t n = len < sizeof(cmd) - 1 ? len : sizeof(cmd) - 1;
+        memcpy(cmd, p, n);
+        cmd[n] = 0;
+        if (s_setup_hook) s_setup_hook(cmd, out, sizeof(out));
+        reply_str(type, seq, out);
+        break;
+    }
     case DL_C6: {                       /* the Wi-Fi chip's firmware: version, or install (board restarts) */
         char cmd[96];
         size_t n = len < sizeof(cmd) - 1 ? len : sizeof(cmd) - 1;
@@ -882,12 +924,26 @@ static bool tcp_authenticated(void)
 #endif
 }
 
+/* Freeze BOTH command transports before the dedicated SD mode reboots.
+ * Refuse if a multipart PUT is still open; don't interrupt a transfer. */
+static bool s_storage_restart;
+bool lx_devlink_prepare_storage_restart(void)
+{
+    if (!s_dispatch_lock || xSemaphoreTake(s_dispatch_lock, 0) != pdTRUE) return false;
+    bool ok = !s_put_f && lx_app_state() == LX_APP_IDLE;
+    if (ok) s_storage_restart = true;
+    xSemaphoreGive(s_dispatch_lock);
+    return ok;
+}
+
 static void handle_frame(dl_transport_t transport, uint8_t type, uint16_t seq,
                          uint8_t *payload, uint32_t len, bool crc_ok)
 {
     xSemaphoreTake(s_dispatch_lock, portMAX_DELAY);
     s_reply_transport = transport;
-    if (!crc_ok && !(transport == DL_TRANSPORT_TCP && !tcp_authenticated())) {
+    if (s_storage_restart) {
+        reply_err(type, seq, "restarting for USB storage");
+    } else if (!crc_ok && !(transport == DL_TRANSPORT_TCP && !tcp_authenticated())) {
         reply_err(type, seq, "frame CRC mismatch");
     } else if (transport == DL_TRANSPORT_TCP) {
 #if CONFIG_LX_DEVLINK_TCP
@@ -1270,7 +1326,8 @@ esp_err_t lx_devlink_start(void)
 #else
     usb_serial_jtag_driver_config_t cfg = {
         .rx_buffer_size = 40 * 1024,
-        .tx_buffer_size = 16 * 1024,
+        .tx_buffer_size = 20 * 1024,    /* over 16 KB (SPIRAM_MALLOC_ALWAYSINTERNAL): the ring goes to PSRAM like the
+                                           receive one, not 16 KB of internal RAM (the driver's ISR isn't IRAM) */
     };
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);
     if (err != ESP_OK) {

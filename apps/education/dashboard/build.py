@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sensor Dashboard (education): links its own LVGL 9.2.2 (launcher/managed_components; lv_conf.h here).
+"""Sensor Dashboard (education): links its own LVGL 9.6.1 (launcher/managed_components; lv_conf.h here).
     python apps/education/dashboard/build.py  -> SDcard/apps/Education/dashboard/dashboard.papp"""
 import os
 import sys

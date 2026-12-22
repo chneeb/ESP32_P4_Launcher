@@ -20,6 +20,8 @@ void lx_devlink_early_init(void);
 esp_err_t lx_devlink_start(void);
 /* Stops (true) and restarts (false) DevLink while an app has USB-C as a device of its own (lx_usbd). */
 void lx_devlink_pause(bool pause);
+/* Freeze commands for a pending storage-mode reboot, unless a transfer/app is active. */
+bool lx_devlink_prepare_storage_restart(void);
 /* DevLink over the network (TCP, CONFIG_LX_DEVLINK_TCP): switched on and off in Settings -> Wi-Fi,
  * off by default, kept in /sd/config/devlink.txt. While it is on, Wi-Fi stays up while apps run so a
  * host can go on monitoring or stopping them. */
@@ -31,6 +33,10 @@ uint16_t    lx_devlink_network_port(void);
 
 /* Counts changes to /sd/apps made over DevLink (put, rm, mkdir, rename): the home screen rescans */
 uint32_t lx_devlink_app_changes(void);
+
+/* DL_SETUP: the launcher's first-start setup answers it (called on the DevLink task: it may only
+ * set a request and read state; out gets the reply text) */
+void lx_devlink_set_setup_hook(void (*hook)(const char *cmd, char *out, size_t cap));
 
 /* Log sink for app output (pass to lx_app_init). */
 void lx_devlink_app_log(const char *text, size_t len);

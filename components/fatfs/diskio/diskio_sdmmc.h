@@ -47,6 +47,10 @@ bool ff_sdmmc_bus_fell_back(void);
  */
 int ff_sdmmc_bus_width(void);
 
+/* launcher: a registered card's sectors with the 4-bit -> 1-bit recovery, FatFS mounted or not (USB SD) */
+esp_err_t ff_sdmmc_card_read(sdmmc_card_t *card, void *buf, size_t sector, size_t count);
+esp_err_t ff_sdmmc_card_write(sdmmc_card_t *card, const void *buf, size_t sector, size_t count);
+
 #ifdef __cplusplus
 }
 #endif

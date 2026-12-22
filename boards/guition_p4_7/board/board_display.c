@@ -120,6 +120,8 @@ static const panel_t k_panel_new = {
 };
 
 static esp_lcd_panel_handle_t s_panel;
+static esp_lcd_panel_io_handle_t s_io;
+static const panel_t *s_pn;
 static uint16_t *s_fbs[NUM_FBS];
 static int s_visible;
 static volatile bool s_flip_pending;
@@ -277,6 +279,8 @@ esp_err_t bsp_display_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &dbi_cfg, &io), TAG, "DBI io");
 
     const panel_t *pn = detect_panel(io);
+    s_io = io;
+    s_pn = pn;
     s_is_y = pn != &k_panel_v1;           /* GPIO 0 = panel reset: Y wiring (amp GPIO 11, mic 48) */
     esp_lcd_dpi_panel_config_t dpi_cfg = {
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
@@ -408,9 +412,23 @@ esp_err_t bsp_display_scanout(bool on)
         bsp_display_backlight(0);
         s_backlight = bl;
         s_scan_off = true;
+        if (s_pn == &k_panel_new) {         /* display off + sleep in: resynced by sleep out below */
+            esp_lcd_panel_io_tx_param(s_io, 0x28, NULL, 0);
+            esp_lcd_panel_io_tx_param(s_io, 0x10, NULL, 0);
+            vTaskDelay(pdMS_TO_TICKS(120));
+        }
         return esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_BAR_HORIZONTAL);
     }
     esp_err_t e = esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_NONE);
+    if (s_pn == &k_panel_new) {
+        /* The 2026 panel loses its timing when the video stream stops and comes back (broken picture,
+         * then black; the V1 panel picks it up again): sleep out + display on once the stream runs */
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_lcd_panel_io_tx_param(s_io, 0x11, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        esp_lcd_panel_io_tx_param(s_io, 0x29, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
     s_scan_off = false;
     xSemaphoreTake(s_vsync, 0);
     bsp_display_backlight(s_backlight);

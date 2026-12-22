@@ -15,5 +15,5 @@ FAST = '-DIRAM_ATTR=__attribute__((section(".fast.text")))'     # hot paths to i
 
 srcs = [os.path.join(HERE, d, f) for d, files in SRCS.items() for f in files] + [os.path.join(HERE, f) for f in GLUE]
 v1build.build('duke3d', srcs, includes=[os.path.join(HERE, i) for i in ['compat', 'duke3d/Engine', 'duke3d/Game', 'duke3d/audiolib']],
-              defines=['-DEXT_RAM_ATTR=', '-DPLATFORM_SUPPORTS_SDL=1', '-DPLATFORM_ESP32=1', '-DSTUB_NETWORKING=1', '-fcommon'] + [FAST, "-O3"], menu_button='0', volume_button='0',
-              rename_main=True, extra_ldflags=['-Wl,--allow-multiple-definition'], icon_dir=HERE, title='Duke Nukem 3D')
+              defines=['-DEXT_RAM_ATTR=', '-DPLATFORM_SUPPORTS_SDL=1', '-DPLATFORM_ESP32=1', '-DSTUB_NETWORKING=1', '-fcommon'] + [FAST, "-O3"] + (["-DDUKE_BENCH"] if os.environ.get("DUKE_BENCH") else []) + ["-D" + d for d in os.environ.get("DUKE_DEFS", "").split()], menu_button='0', volume_button='0',
+              rename_main=True, extra_ldflags=['-Wl,--allow-multiple-definition'], icon_dir=HERE, title='Duke Nukem 3D', perf=True)

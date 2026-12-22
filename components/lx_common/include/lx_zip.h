@@ -27,6 +27,10 @@ typedef struct {
  * comma-separated list exts (".nes,.fds"; NULL or "" = any). */
 bool lx_zip_find(const char *zip, const char *exts, lx_zip_member_t *m);
 
+/* Every file member into out (folders skipped); the count, or -1 when the zip can't be read or holds
+ * more than max */
+int lx_zip_list(const char *zip, lx_zip_member_t *out, int max);
+
 /* "dir/stem.ext" -> zip "dir/stem.zip" that exists and holds a member with extension .ext */
 bool lx_zip_for(const char *path, char *zip, size_t len, lx_zip_member_t *m);
 

@@ -9,8 +9,9 @@
  * A smaller recording: the sink first scales the frame with the PPA into a buffer of that size (encoding
  * on another task while the next frame is scaled was tried: no faster, both wait on PSRAM).
  * Sound (cfg.audio, boards with BSP_CAP_MIC): a task of its own reads the microphone (bsp_audio_in_read,
- * mono at bsp_audio_rate()), encodes 1024-sample AAC-LC frames and adds them to the same file.
+ * mono at bsp_audio_in_rate()), encodes 1024-sample AAC-LC frames and adds them to the same file.
  */
+#include "lx_common.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -52,15 +53,6 @@ __attribute__((weak)) void bsp_camera_stats(uint32_t *frames, uint32_t *dropped)
     if (frames) *frames = 0;
     if (dropped) *dropped = 0;
 }
-/* Boards without a microphone */
-__attribute__((weak)) esp_err_t bsp_audio_in_start(void) { return ESP_ERR_NOT_SUPPORTED; }
-__attribute__((weak)) void bsp_audio_in_stop(void) {}
-__attribute__((weak)) size_t bsp_audio_in_read(int16_t *mono, size_t frames, uint32_t timeout_ms)
-{
-    (void)mono; (void)frames; (void)timeout_ms;
-    return 0;
-}
-__attribute__((weak)) void bsp_audio_in_gain(int db) { (void)db; }
 __attribute__((weak)) esp_err_t bsp_camera_control_set(int id, int32_t value)
 {
     (void)id; (void)value;
@@ -185,8 +177,15 @@ static void mic_task(void *arg)
     esp_aac_enc_get_frame_size(enc, &in_size, &out_size);
     int16_t *pcm = heap_caps_malloc(MIC_FRAME * 2, MALLOC_CAP_SPIRAM);
     uint8_t *out = heap_caps_malloc(out_size > 0 ? out_size : 2048, MALLOC_CAP_SPIRAM);
-    const int rate = bsp_audio_rate();
-    if (pcm && out && in_size == MIC_FRAME * 2 && bsp_audio_in_start() == ESP_OK) {
+    const int rate = bsp_audio_in_rate();
+    bool mic_claimed = false;
+    bool mic_started = false;
+    if (pcm && out && in_size == MIC_FRAME * 2) {
+        mic_claimed = lx_svc_mic_claim();
+        mic_started = mic_claimed && bsp_audio_in_start() == ESP_OK;
+        if (mic_claimed && !mic_started) lx_svc_mic_release();
+    }
+    if (mic_started) {
         int64_t base = -1;
         uint64_t samples = 0;              /* read so far */
         uint32_t silent = 0;               /* frames the encoder gave nothing for (its delay) */
@@ -220,10 +219,12 @@ static void mic_task(void *arg)
             else if (r == LX_MP4_ERR) break;
         }
         bsp_audio_in_stop();
+        lx_svc_mic_release();
         ESP_LOGI(TAG, "microphone: %llu samples, stack left %u bytes", (unsigned long long)samples,
                  (unsigned)uxTaskGetStackHighWaterMark(NULL));
     } else {
-        ESP_LOGW(TAG, "microphone not started (frame %d bytes)", in_size);
+        ESP_LOGW(TAG, "microphone not started (frame %d bytes, capture %s)", in_size,
+                 mic_claimed ? "unavailable" : "busy or unavailable");
     }
     heap_caps_free(pcm);
     heap_caps_free(out);
@@ -246,7 +247,11 @@ static void mic_end(void)
 static void mic_begin(void)
 {
     esp_aac_enc_config_t cfg = ESP_AAC_ENC_CONFIG_DEFAULT();
-    cfg.sample_rate = bsp_audio_rate();
+    cfg.sample_rate = bsp_audio_in_rate();
+    if (cfg.sample_rate <= 0) {
+        ESP_LOGW(TAG, "microphone has no supported input rate; recording without sound");
+        return;
+    }
     cfg.channel = 1;
     cfg.bitrate = MIC_BITRATE;
     cfg.adts_used = false;
@@ -397,7 +402,16 @@ static int cam_blit(papp_surface_t *s, int x, int y, int w, int h, uint32_t flag
     return r;
 }
 
+static int cam_photo_at(const char *path, int quality);
 static int cam_photo(const char *path, int quality)
+{
+    USB0_ALIAS(path);
+    int r = cam_photo_at(path, quality);
+    USB0_ALIAS_FREE(path);
+    return r;
+}
+
+static int cam_photo_at(const char *path, int quality)
 {
     if (!path || quality < 0 || quality > 100) return PAPP_E_ARG;
     SVC_ENTER();
@@ -414,9 +428,9 @@ static int cam_photo(const char *path, int quality)
     if (s_open) r = get_frame(&f, 1000);
     if (r == PAPP_E_OK) {
         int bw = f.w & ~15, bh = f.h & ~15;     /* the JPEG engine's 4:2:0 blocks */
-        size_t px = ((size_t)bw * bh * 2 + 63) & ~(size_t)63, room = ((size_t)bw * bh + 63) & ~(size_t)63;
-        rgb = heap_caps_aligned_alloc(64, px, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-        jpg = heap_caps_aligned_alloc(64, room, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        size_t px = ((size_t)bw * bh * 2 + LX_CACHE_LINE - 1) & ~(size_t)(LX_CACHE_LINE - 1), room = ((size_t)bw * bh + LX_CACHE_LINE - 1) & ~(size_t)(LX_CACHE_LINE - 1);
+        rgb = heap_caps_aligned_alloc(LX_CACHE_LINE, px, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        jpg = heap_caps_aligned_alloc(LX_CACHE_LINE, room, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         esp_err_t e = rgb && jpg ? lx_comp_frame_rgb565(f.data, f.w, f.h, f.fmt == BSP_CAM_RGB565, (f.w - bw) / 2,
                                                         (f.h - bh) / 2, bw, bh, rgb, px)
                                  : ESP_ERR_NO_MEM;
@@ -493,7 +507,16 @@ static void rec_sink(const bsp_camera_frame_t *f, void *user)
     s_rec.sink_us += esp_timer_get_time() - t0;
 }
 
+static int cam_record_at(const char *path, const papp_rec_cfg_t *cfg);
 static int cam_record_start(const char *path, const papp_rec_cfg_t *cfg)
+{
+    USB0_ALIAS(path);
+    int r = cam_record_at(path, cfg);
+    USB0_ALIAS_FREE(path);
+    return r;
+}
+
+static int cam_record_at(const char *path, const papp_rec_cfg_t *cfg)
 {
     if (!path) return PAPP_E_ARG;
     SVC_ENTER();
@@ -519,7 +542,7 @@ static int cam_record_start(const char *path, const papp_rec_cfg_t *cfg)
         s_rec.w = (uint16_t)w;
         s_rec.h = (uint16_t)h;
         if (scale) {
-            s_rec.scaled_size = ((size_t)w * h * 3 / 2 + 63) & ~(size_t)63;
+            s_rec.scaled_size = ((size_t)w * h * 3 / 2 + LX_CACHE_LINE - 1) & ~(size_t)(LX_CACHE_LINE - 1);
             s_rec.scaled = heap_caps_aligned_calloc(64, 1, s_rec.scaled_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
             if (!s_rec.scaled) r = PAPP_E_NOMEM;
         }

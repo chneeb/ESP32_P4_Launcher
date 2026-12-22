@@ -23,10 +23,14 @@ CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
 # Seeks in big files (ROMs paged from the card) without walking the cluster chain
 CONFIG_FATFS_USE_FASTSEEK=y
-# Three FatFS drives: the SD card, a USB drive at /usb (components/lx_usbdisk), one spare
-CONFIG_FATFS_VOLUME_COUNT=3
+# SD card plus four independently mounted USB mass-storage devices.
+CONFIG_FATFS_VOLUME_COUNT=5
 # Volume labels (the USB drive's name on the home screen)
 CONFIG_FATFS_USE_LABEL=y
+# VFS entries (IDF default 8): console, /dev/null, sockets, /sd, up to four USB drives and the camera's
+# video devices. With 8, a mounted USB drive left none for the camera: "Failed to register video VFS dev
+# name=video0", the Camera app said "no camera" (7" v3, 0.47.1). A slot is one pointer
+CONFIG_VFS_MAX_COUNT=16
 
 # Wi-Fi through the ESP32-C6 companion (SDIO, slot 1; the SD card is slot 0)
 CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
@@ -35,6 +39,9 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
 # esp_hosted's own options (transport, pins, memory) are in each board's sdkconfig.board: their names
 # differ between esp_hosted 2.x and 3.x, and an unknown name is only a warning
+# esp_hosted 3.x does not start itself before app_main: lx_net_hosted_start does, after bsp_init, with the
+# board's C6 wiring (bsp_c6_sdio; docs/MULTI_BOARD_PLAN.md)
+CONFIG_ESP_HOSTED_AUTO_CALL_INIT_BEFORE_APP_MAIN=n
 
 # Self-update: a new launcher that doesn't confirm itself is rolled back
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
@@ -99,3 +106,16 @@ CONFIG_ETH_DMA_TX_BUFFER_NUM=6
 # DNS servers per interface: a board that loses its Ethernet cable goes back to the Wi-Fi's DNS servers
 # (otherwise the router behind the cable stays the first one)
 CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
+
+# L2 cache lines of 128 bytes instead of 64: PSRAM is read and written in longer bursts, and apps keep
+# their code, data and frames there. No cost in internal RAM (the cache stays 128 KB). Measured on a
+# Waveshare 7B in Karting HD: 21.2 -> 23.9 fps, the 3D band copy-out about 40% shorter, geometry 20%.
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# Internal RAM: ring buffer (non-ISR) and heap code in flash instead of IRAM: 10 KB more internal RAM
+# for the launcher (not for apps' FAST: that code sat below the largest free block). The heap option
+# forces the SPI master ISR out of IRAM too: SPI transfers (Elecrow C6, 3.5" LCD) wait during flash writes.
+# FreeRTOS stays in IRAM (CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH): in flash it gave 12 KB more but cost
+# the v1.x chip ~6% PSRAM bandwidth and 3-5% in games (Genesis, Neo Geo, Quake), measured on the 7" v1.
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y

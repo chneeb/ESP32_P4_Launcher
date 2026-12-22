@@ -1,6 +1,6 @@
 # ESP32-P4 Launcher — Architecture
 
-> Status: describes **launcher 0.41.0** (PAPP ABI 2.0). It started as the proposal (draft v0.1,
+> Status: describes **launcher 0.44.0** (PAPP ABI 2.0). It started as the proposal (draft v0.1,
 > 2026-10-29) derived from the PAPP implementation in `C:\ESPIDFprojects\RetroESP32_P4`; §2 and §12 keep
 > that history, the rest follows the code. Where this text and the code differ, the code wins:
 > `components/papp_abi/include/papp_abi.h` (format and interfaces), `components/lx_loader/lx_app.c` (loader,
@@ -294,26 +294,27 @@ This gives DLL-like behaviour (link-by-name, load-time resolution, clear errors)
 function-pointer-table speed and no symbol strings on the device. `SYS.abi_version` reports 2.0
 ("preview"); the interfaces version independently under it.
 
-### 6.2 Interface catalogue (launcher 0.41.0)
+### 6.2 Interface catalogue (launcher 0.44.0)
 
 | ID | Ver. | Interface | Key functions | Notes |
 |---|---|---|---|---|
 | `SYS ` | 5 | System | ABI version, log, `time_us`, `delay_ms`, `exit_requested`, `board_id`; v2 `local_time`, v3 `utc_time`, v4 `chip_rev`, v5 `random` (hardware RNG) | always present |
-| `MEM ` | 3 | Memory | `alloc(size, caps, align)`, `realloc`, `free`, `free_size(caps)` | caps are **abstract**: `FAST` (internal), `DMA`, `LARGE` (PSRAM); v2 (launcher 0.29.1) `code_alloc` / `code_free` / `code_sync`: executable PSRAM for JITs (64 KB-aligned block mapped a second time with EXEC; the app writes code through the data address and runs it at the returned one after `code_sync` = cache write-back + I-cache invalidate + `fence.i`); since 0.29.2 `code_sync` also takes executable internal SRAM (the app's FAST region, e.g. a JIT's hot code buffer; older launchers return `PAPP_E_ARG`); leftover blocks are freed at exit |
+| `MEM ` | 4 | Memory | `alloc(size, caps, align)`, `realloc`, `free`, `free_size(caps)` | caps are **abstract**: `FAST` (internal), `DMA`, `LARGE` (PSRAM); v2 (launcher 0.29.1) `code_alloc` / `code_free` / `code_sync`: executable PSRAM for JITs (64 KB-aligned block mapped a second time with EXEC; the app writes code through the data address and runs it at the returned one after `code_sync` = cache write-back + I-cache invalidate + `fence.i`); since 0.29.2 `code_sync` also takes executable internal SRAM (the app's FAST region, e.g. a JIT's hot code buffer; older launchers return `PAPP_E_ARG`); leftover blocks are freed at exit; v4 (0.50) `cache_autoload(slot, addr, size)`: the L2 cache's autoload over up to 3 PSRAM ranges (L2 sections 1..3; a miss there also fetches the next lines: faster reads in order, ~55% slower scattered misses in that range only), turned off at teardown; the launcher calls IDF's `s_cache_hal_init_ctx` after each change, else the next flash / MMU operation puts the old state back |
 | `THRD` | 1 | Threads & sync | thread create/join/exit/self (stack size + location, `PAPP_PRIO_LOW/NORMAL/HIGH`, core), yield, TLS slot, `app_exit`, mutex (recursive or not), semaphore, queue | all tracked; at most 16 threads besides main; no event flags or timers (IRQ has hardware timers) |
-| `FS  ` | 3 | Files | open/close/read/write/seek/tell/size/remove/mkdir; v2 `stat`, `rename`, `rmdir`, `opendir`/`readdir`/`closedir` (8 open); v3 `space` | plain mount paths (`/sd`, `/usb`), not sandboxed (§7.6); a missing `X.nes` opens from `X.zip`; handles closed at teardown |
+| `FS  ` | 3 | Files | open/close/read/write/seek/tell/size/remove/mkdir; v2 `stat`, `rename`, `rmdir`, `opendir`/`readdir`/`closedir` (8 open); v3 `space` | plain mount paths (`/sd`, `/usb`; `/usb0` = `/usb`), not sandboxed (§7.6); a missing `X.nes` opens from `X.zip`; handles closed at teardown |
 | `DISP` | 5 | Display / compositor | `info()`, surface create/destroy (RGB565, scale mode, 1 or 2 buffers), `lock`, `present` (vsync), `touch_read`; v3 `present_ext` (app's own buffer; since launcher 0.29.1 copied into the surface's spare buffer); since 0.29.1 a present on a 2-buffer surface returns at once and a launcher task scales and flips while the app draws its next frame (1-buffer surfaces stay synchronous); v4 `blit` (PPA into the surface: RGB565 / ARGB8888 / A8 pictures, scaled in 1/16 steps, quarter turns, mirrors via an SRM pass into a launcher buffer, then blended with colour key and alpha) and `fill` (PPA fill); v5 (launcher 0.37) `blit_yuv` (planar YUV 4:2:0 video frame -> RGB565, scaled, by the PPA; §7.11) | §7.3 |
 | `CODC` | 2 | Codecs | Decoders: open / send / receive / flush / close on a container's packets, out comes YUV 4:2:0 (for `blit_yuv`) or 16-bit PCM; MP3 + AAC built in (esp_audio_codec 2.5.0), H.264 = codec module from the SD card (`/sd/launcher/codecs/h264.papp`, FFmpeg), cores 1 or 2; JPEG info / decode / encode in RGB565 on the P4's JPEG engine | v1 (launcher 0.37); §7.11; H.264 hardware encode later |
 | `AUDI` | 1 | Audio | `output_rate`, stream `open` (rate, channels, format), `write` (blocks while the ring is full), `pause`, `set_gain`, `clear`, `stats` | push only; the launcher mixes + resamples (§7.4) |
+| `MICR` | 1 | Microphone capture | capability/rate hint, exclusive on-demand `open` (reports actual rate), mono S16 `read`, `close` | onboard PDM / codec mic or USB Audio Class 1; automatically closed at app exit; `docs/PAPP_MICROPHONE.md` |
 | `INPT` | 6 | Input | gamepad state (4 players, standard layout), key state + modifiers, event queue; v2 analog, v3 keyboard present, v4 joystick / motion / rumble, v5 wheel range + force feedback, v6 mouse | §7.5 |
-| `UI  ` | 5 | Launcher dialogs | **content browser** (`pick_file`: extensions, start dir, saves), message box; v2 menu; v3 volume; v4 **Wi-Fi picker** (the network chosen becomes the board's saved one; the app never sees the password); v5 `open_app` / `open_store` hand-off (§8.2) | drawn by the launcher (`lx_ui`) over the app |
+| `UI  ` | 6 | Launcher dialogs | **content browser** (`pick_file`: extensions, start dir, saves), message box; v2 menu; v3 volume; v4 **Wi-Fi picker** (the network chosen becomes the board's saved one; the app never sees the password); v5 `open_app` / `open_store` hand-off; v6 `open_app_return` (back to the caller, §8.2) | drawn by the launcher (`lx_ui`) over the app |
 | `PWR ` | 1 | Power | battery voltage, current, charge; pause charging (back on at teardown) | boards that measure it (Tab5) |
 | `NET ` | 1 | Network | Wi-Fi (up with the saved network, info, scan, join for the run, SoftAP, events), DNS, TCP/UDP sockets with poll, TLS client, HTTP/1.1 client | v1 (launcher 0.29); the first call keeps Wi-Fi on for the run; `docs/NET_BLE_PROPOSAL.md` |
 | `BLE ` | 2 | Bluetooth LE | scan, connect, GATT client (discover, read, write, subscribe), GATT server (one table, values kept by the launcher, notify/indicate), advertising, events | v1 (launcher 0.29), Guition boards and Tab5; the stack (Bluedroid since 0.35, NimBLE before) runs only while used; §7.10; `docs/NET_BLE_PROPOSAL.md` |
 | `IRQ ` | 1 | Pins, timers, interrupts | free-pin mask, pin config/read/write, pin and timer interrupts on a chosen core, deferred (`wait`) or direct (app's FAST function in the interrupt) | v1 (launcher 0.35); §7.9 |
 | `CAM ` | 2 | Camera | info, open (YUV420 / RGB565 frames), frame / release, `blit` (PPA preview onto a surface), `photo` (hardware JPEG), `record_start` / `stop` / `status` (H.264 hardware encoder -> MP4 on the launcher's tasks, `cfg.audio` = + the microphone as AAC-LC (`info.mic`, bsp_audio_in_*); v1 `papp_rec_cfg_t.w/h` = a smaller recording, PPA-scaled); v2 `control_set` / `control_get` = picture controls (auto / manual exposure, EV, white balance auto / hold, warmth, brightness, contrast, saturation, hue, sharpness: drivers/lx_camdrv/lx_camctl.c in esp_video's ISP pipeline hook) | v2 (launcher 0.39), the Guition 7"; `docs/CAMERA_PLAN.md` |
 | `ESPN` | 1 | ESP-NOW | info (present, MAC, channel), start / stop, set_pmk, add_peer / del_peer (encrypted with an LMK), `send` (queued, returns an id; unicast peers added by themselves, NULL = broadcast), `recv`, `sent` (delivery reports), stats | v1 (launcher 0.39), boards whose C6 runs the launcher's firmware (`...-lx1`); §7.12 |
-| `USBH` | 2 | USB host | open a device the launcher's pad drivers don't hold, claim interfaces, control / bulk / interrupt transfers, `clear_halt`, `gone`; v2 `claim_endpoint` (one endpoint at a time, for channel-limited hosts) | at most 4 devices; closed at teardown |
+| `USBH` | 3 | USB host | open a device the launcher's pad drivers don't hold, claim interfaces, control / bulk / interrupt transfers, `clear_halt`, `gone`; v2 `claim_endpoint`; v3 per-packet isochronous transfers | at most 4 devices; closed at teardown |
 | `HIDD` | 1 | USB HID device | the board's USB-C as the app's own keyboard / mouse | DevLink paused meanwhile; given back at teardown |
 
 Proposed in the first draft and not built: `GFX` (PPA blits and fills became DISP v4 `blit` / `fill`),
@@ -371,7 +372,7 @@ MEM placement:
 - `FAST` goes to internal SRAM and `LARGE` to PSRAM.
 - With no preference, blocks under 1 KB go to internal SRAM and larger ones to PSRAM; if that pool is
   full, the other one is tried.
-- `DMA` blocks are 64-byte aligned. `LPRAM` is the P4's LP SRAM, given out only on request (MEM v3).
+- `DMA` blocks are aligned and sized to the PSRAM cache line (64 or 128 bytes, `LX_CACHE_LINE`; apps align their own DMA buffers to `PAPP_CACHE_LINE` = 128). `LPRAM` is the P4's LP SRAM, given out only on request (MEM v3).
 - With `--libc`, `malloc` goes through MEM, or through a TLSF arena in PSRAM when the app is built with
   `-DPAPP_HEAP_ARENA_MB`.
 
@@ -464,7 +465,9 @@ by `lx_ui` with the light `lx_gfx` renderer into the panel buffer, and the app's
 
 - **UI**: LVGL 9.2 home screen (`launcher/main/home.c`): app tiles and folders, search over all folders (a
   USB keyboard letter opens it), and Settings (Wi-Fi, Bluetooth speaker and pads, controller mapping,
-  update…). Each tile has a menu with the version, Move to folder and Delete. The **Store** (`store.c`,
+  update…). Each tile has a menu (long press, X / Y or Tab) with the version: an app's has Open in Store,
+  Move to folder and Remove (asked first; deletes its directory, store_remove_app), a folder's Rename and
+  Delete. The **Store** (`store.c`,
   catalogue in `components/lx_update/lx_appstore`) is the first tile.
 - **No index cache**: the home screen reads `/sd/apps` and each app's manifest when it starts.
 - **No file associations**: an app opens its content with the content browser (`UI.pick_file`); the
@@ -492,6 +495,11 @@ by `lx_ui` with the light `lx_gfx` renderer into the panel buffer, and the app's
   the new layout). While images fit 3 MB both name the same files; for a bigger image `make_release.py
   --bridge <latest.json of a <= 3 MB 0.38+ release>` puts that bridge in `boards` (and the top level), so a
   pre-0.38 board goes old -> bridge -> move -> newest. Without --bridge make_release refuses such an image.
+  Two files since 0.48: launchers up to 0.38 read only the first 4 KB of latest.json, and with every image over
+  3 MB (family images) the file outgrew that. Launchers 0.48+ read `latest2.json` first (same shape, every board
+  and C6 offer, up to 64 KB) and `latest.json` only when the release has none (404 or not JSON; not when the
+  server is out of reach). latest.json keeps the boards of launchers up to 0.47 (`OLD_LAUNCHER_BOARDS`), drops
+  C6 offers to stay under 4095 bytes, and never gets a new board.
 
 ### 7.8 DevLink — remote development service
 
@@ -850,6 +858,11 @@ ABI:
    is reported in a message box on the home screen. `papp_ui_open_store(id)` exits the same way and the
    home screen opens the Store on that app's page. Errors (`PAPP_E_ARG`, `PAPP_E_NOT_FOUND`,
    `PAPP_E_LIMIT`) come back before anything happens, so the app keeps running.
+   UI v6 (PR #168) `papp_ui_open_app_return(target, arg, return_arg)` does the same and keeps the caller:
+   when the target exits by itself with code 0, or fails to load, the caller starts again with
+   `return_arg` as argv[1] (Files saves its panes in `/sd/config/files-session.bin` and comes back to
+   them after "Open with"). A crash, an error code, HOME -> Quit or a DevLink stop go home; in a chain of
+   hand-offs only the first caller is kept. On a launcher before v6 Files falls back to `open_app`.
 
 ### 8.3 Crashes
 

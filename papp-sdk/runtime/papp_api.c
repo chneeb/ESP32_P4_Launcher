@@ -23,6 +23,7 @@ papp_import_t __papp_imports[] = {
     { PAPP_IF_CODC, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* hardware JPEG (0.37+) */
     { PAPP_IF_CAM, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* camera (0.39+, boards with one) */
     { PAPP_IF_ESPN, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* ESP-NOW (0.39+, a C6 with launcher firmware) */
+    { PAPP_IF_MICR, PAPP_IF_MICR_VER, PAPP_IMPORT_OPTIONAL, 0 }, /* microphone capture */
 };
 
 #define SYS ((const papp_if_sys_t *)__papp_imports[0].iface)
@@ -42,6 +43,7 @@ papp_import_t __papp_imports[] = {
 #define CODC ((const papp_if_codc_t *)__papp_imports[14].iface)
 #define CAM  ((const papp_if_cam_t *)__papp_imports[15].iface)
 #define ESPN ((const papp_if_espn_t *)__papp_imports[16].iface)
+#define MICR ((const papp_if_micr_t *)__papp_imports[17].iface)
 
 const papp_if_sys_t *papp_if_sys(void) { return SYS; }
 const papp_if_mem_t *papp_if_mem(void) { return MEM; }
@@ -106,6 +108,10 @@ void   papp_code_free(void *code)          { if (MEM->hdr.version >= 2) MEM->cod
 int    papp_code_sync(void *code, size_t size)
 {
     return MEM->hdr.version >= 2 ? MEM->code_sync(code, size) : PAPP_E_UNSUPPORTED;
+}
+int    papp_mem_cache_autoload(int slot, const void *addr, size_t size)
+{
+    return MEM->hdr.version >= 4 ? MEM->cache_autoload(slot, addr, size) : PAPP_E_UNSUPPORTED;
 }
 
 const papp_if_disp_t *papp_if_disp(void) { return DISP; }
@@ -349,6 +355,14 @@ int papp_ui_open_app(const char *target, const char *arg)
     papp_exit(PAPP_EXIT_OPEN_APP);
 }
 
+int papp_ui_open_app_return(const char *target, const char *arg, const char *return_arg)
+{
+    if (!UI || UI->hdr.version < 6 || !UI->open_app_return) return PAPP_E_UNSUPPORTED;
+    int e = UI->open_app_return(target, arg ? arg : "", return_arg ? return_arg : "");
+    if (e != PAPP_E_OK) return e;
+    papp_exit(PAPP_EXIT_OPEN_APP);
+}
+
 int papp_ui_open_store(const char *app_id)
 {
     if (!UI || UI->hdr.version < 5 || !UI->open_store) return PAPP_E_UNSUPPORTED;
@@ -365,12 +379,44 @@ const papp_if_net_t *papp_net(void) { return NET; }
 
 const papp_if_ble_t *papp_ble(void) { return BLE; }
 const papp_if_usbh_t *papp_usbh(void) { return USBH; }
+const papp_if_micr_t *papp_micr(void) { return MICR; }
+bool papp_mic_available(void) { return MICR && MICR->available(); }
+uint32_t papp_mic_sample_rate(void) { return MICR ? MICR->sample_rate() : 0; }
+papp_mic_stream_t *papp_mic_open(int gain_db, uint32_t *sample_rate)
+{ return MICR ? MICR->open(gain_db, sample_rate) : NULL; }
+size_t papp_mic_read(papp_mic_stream_t *s, int16_t *mono, size_t frames, uint32_t timeout_ms)
+{ return MICR && s ? MICR->read(s, mono, frames, timeout_ms) : 0; }
+void papp_mic_close(papp_mic_stream_t *s) { if (MICR && s) MICR->close(s); }
 const papp_if_pwr_t *papp_pwr(void) { return PWR; }
 const papp_if_hidd_t *papp_hidd(void) { return HIDD; }
 const papp_if_irq_t  *papp_irq(void)  { return IRQ; }
 const papp_if_codc_t *papp_codc(void) { return CODC; }
 const papp_if_cam_t  *papp_cam(void)  { return CAM; }
 const papp_if_espn_t *papp_espn(void) { return ESPN; }
+int papp_espn_get_only(void)
+{
+    if (!ESPN || ESPN->hdr.version < 2 ||
+        ESPN->hdr.size < offsetof(papp_if_espn_t, get_only) + sizeof(ESPN->get_only) || !ESPN->get_only)
+        return PAPP_E_UNSUPPORTED;
+    return ESPN->get_only();
+}
+int papp_espn_set_only(bool enabled)
+{
+    if (!ESPN || ESPN->hdr.version < 2 ||
+        ESPN->hdr.size < offsetof(papp_if_espn_t, set_only) + sizeof(ESPN->set_only) || !ESPN->set_only)
+        return PAPP_E_UNSUPPORTED;
+    return ESPN->set_only(enabled);
+}
+
+int papp_wifi_is_enabled(void)
+{
+    int only = papp_espn_get_only();
+    return only < 0 ? only : (only == 0);
+}
+int papp_wifi_set_enabled(bool enabled)
+{
+    return papp_espn_set_only(!enabled);
+}
 
 /* papp_irq_thread: a thread on the interrupt's core that calls fn per event until h is detached or the
  * app is asked to exit */

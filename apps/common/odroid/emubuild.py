@@ -42,10 +42,11 @@ SHIM = [os.path.join(HERE, "odroid_papp.c"), os.path.join(HERE, "rtos_papp.c")]
 
 
 def build_emu(name, core_dir, srcs, app, defines=(), includes=(), opt="-O2", cflags=(), cxx=False,
-              icon=None, per_file=None):
+              icon=None, per_file=None, extra_ldflags=()):
     """srcs are relative to core_dir. app: id, name, root, exts, save_dir, run, [noext], [stack],
     [exclude] (files the browser hides), [nodirs] (no sub-folders).
-    per_file: {src relative to core_dir: [extra flags]} (e.g. -O3 for hot files)."""
+    per_file: {src relative to core_dir: [extra flags]} (e.g. -O3 for hot files).
+    extra_ldflags: added to the link (e.g. objects the app's build.py made itself)."""
     main = os.path.join(HERE, "emu_main.c")
     q = lambda s: '"' + s + '"'
     main_defs = [f"-DEMU_ID={q(app['id'])}", f"-DEMU_NAME={q(app['name'])}", f"-DEMU_ROOT={q(app['root'])}",
@@ -64,7 +65,7 @@ def build_emu(name, core_dir, srcs, app, defines=(), includes=(), opt="-O2", cfl
     result = papp_build.build(name, sources, includes=incs, libc=True, app_cflags=app_flags,
                               per_file_cflags={main: main_defs, **{os.path.join(core_dir, f): list(v)
                                                                    for f, v in (per_file or {}).items()}},
-                              out_dir=out,
+                              out_dir=out, extra_ldflags=extra_ldflags,
                               extra_libs=(["-lstdc++", "-lsupc++"] if cxx else []),
                               icon_dir=os.path.dirname(icon) if icon else None)
     # default icon: apps/common/icons/<name>.png (88x88 PNG)
