@@ -145,3 +145,14 @@ esp_err_t bsp_sdcard_unmount(void)
     ESP_LOGI(TAG, "SD unmounted");
     return err;
 }
+
+/* The C6 on SDIO (esp_hosted), the P4 Function EV board's pins (as the Waveshare 7B) */
+const bsp_c6_sdio_t *bsp_c6_sdio(void)
+{
+    static const bsp_c6_sdio_t c6 = {
+        .slot = 1, .width = 4,
+        .clk = 18, .cmd = 19, .d0 = 14, .d1 = 15, .d2 = 16, .d3 = 17,
+        .reset = 54, .clock_khz = 40000, .queue = 12,
+    };
+    return &c6;
+}
